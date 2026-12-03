@@ -20,7 +20,7 @@ type AppHarness = Harness<'static, Box<PhotocraftApp>>;
 const NO_CURSOR: &str = "cursors.noCursorWhilePainting";
 const ONLY_CROSSHAIR: &str = "cursors.showOnlyCrosshairWhilePainting";
 const HIDE_LABEL: &str = "No Cursor While Painting";
-const CROSSHAIR_LABEL: &str = "Show only crosshair while painting";
+const CROSSHAIR_LABEL: &str = "Show Only Crosshair While Painting";
 
 fn paint_prefs(h: &mut AppHarness, hide: bool, crosshair: bool) {
     h.state_mut().run("prefs.set", json!({"values": { (NO_CURSOR): hide, (ONLY_CROSSHAIR): crosshair }})).unwrap();

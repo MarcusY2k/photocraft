@@ -8,17 +8,13 @@ use photocraft_engine::prefs::{self, SECTIONS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub(super) const PAINT_CROSSHAIR: &str = "cursors.showOnlyCrosshairWhilePainting";
-pub(super) const PAINT_NO_CURSOR: &str = "cursors.noCursorWhilePainting";
-pub(super) const PAINT_NO_CURSOR_LABEL: &str = "No Cursor While Painting";
-
 /// The engine's editable preference pages, by their serde names: the settings struct the window's document is
 /// built over. The engine's other preference fields (shortcuts, layouts, remembered dialogs) are not Preferences
 /// pages and stay out of the document.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct PrefPages {
-    general: prefs::General,
+    general: GeneralPage,
     interface: prefs::Interface,
     workspace: prefs::Workspace,
     tools: prefs::Tools,
@@ -39,11 +35,22 @@ pub(super) struct PrefPages {
     integrations: prefs::Integrations,
 }
 
+/// The General page adds a button after its engine-backed settings. Its placeholder never becomes a preference.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct GeneralPage {
+    #[serde(flatten)]
+    settings: prefs::General,
+    reset_warning_dialogs: bool,
+}
+
+pub(super) const RESET_WARNING_DIALOGS_ROW: &str = "general.resetWarningDialogs";
+
 impl PrefPages {
     /// The pages of `prefs`.
     pub(super) fn of(prefs: &prefs::Preferences) -> Self {
         PrefPages {
-            general: prefs.general.clone(),
+            general: GeneralPage { settings: prefs.general.clone(), ..Default::default() },
             interface: prefs.interface.clone(),
             workspace: prefs.workspace.clone(),
             tools: prefs.tools.clone(),
@@ -70,6 +77,9 @@ impl PrefPages {
         let mut values = Map::new();
         let mut resets = Vec::new();
         for (key, value) in edits {
+            if key == RESET_WARNING_DIALOGS_ROW {
+                continue;
+            }
             match value {
                 Some(value) => {
                     if let Ok(json) = serde_json::to_value(&value) {
@@ -153,6 +163,7 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
         "unitsAndRulers.showRulers",
         "performance.useGpu",
         "performance.gpuBackend",
+        "rawDefaults.ignoreXmpSidecars",
     ] {
         tweak(&mut rules, path, |r| r.hidden());
     }
@@ -181,14 +192,15 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     // RAW Defaults › Resolution drops a typed comma and alerts when it clamps (#18027), which the window's own
     // whole-number row does not.
     tweak(&mut rules, "rawDefaults.resolution", |r| r.custom());
+    // The sharpening checkbox uses the saved medium's None value as off. Its two selects stay visible when off.
+    tweak(&mut rules, "rawDefaults.sharpenFor", |r| r.custom_rows());
+    tweak(&mut rules, "rawDefaults.sharpenAmount", |r| r.label("Amount").custom_rows());
     // Rows that draw their own label or heading, so the window adds none: the Appearance page (Appearance Mode, the
     // themes), Rendering Mode's select, the Memory Usage block and its labelled percent checkbox.
     for path in ["interface.appearanceMode", "performance.renderingMode", "performance.memoryUsageMb", "performance.memoryUsagePercent"] {
         tweak(&mut rules, path, |r| r.custom_rows());
     }
-    // The two stroke cursor checkboxes need to read each other's draft value to decide whether they are enabled.
-    tweak(&mut rules, PAINT_CROSSHAIR, |r| r.custom_rows());
-    tweak(&mut rules, PAINT_NO_CURSOR, |r| r.label(PAINT_NO_CURSOR_LABEL).custom_rows());
+    tweak(&mut rules, "rawDefaults.writeXmpSidecars", |r| r.custom_rows());
     // The favourite fonts are the user's library, not a Type setting.
     tweak(&mut rules, "type.favoriteFonts", |r| r.keep_on_reset());
 
@@ -201,6 +213,7 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     // The pause that bundles arrow-key nudges means nothing with Bundle Arrow-Key Nudges off.
     tweak(&mut rules, "tools.nudgeBundlePauseMs", |r| r.shown_when("tools.bundleNudges", "true"));
 
+    tweak(&mut rules, RESET_WARNING_DIALOGS_ROW, |r| r.label("Reset All Warning Dialogs").custom_rows());
     rules.into_values().collect()
 }
 
@@ -238,6 +251,7 @@ fn label_override(key: &str) -> Option<&'static str> {
         "notificationDurationSeconds" => "Notification Duration (seconds)",
         "bundleNudges" => "Bundle Arrow-Key Nudges",
         "nudgeBundlePauseMs" => "Nudge Bundle Pause (ms)",
+        "showReferencePoint" => "Show Reference Point when using Transform",
         "doNotAppendCopy" => "Do not append \"copy\" to filename when saving a copy",
         "pcraftFullComposite" => "Save Full-Size Composite in .pcraft Files",
         "generatorEnabled" => "Enable Generator",
@@ -246,7 +260,7 @@ fn label_override(key: &str) -> Option<&'static str> {
         "gpuMemoryMb" => "GPU Memory (MB, 0 = Automatic)",
         "openInCameraRaw" => "Open in RAW Develop",
         "openAsSmartObject" => "Open as Smart Object",
-        "writeXmpSidecars" => "Write XMP sidecars",
+        "writeXmpSidecars" => "Sidecars",
         _ => return None,
     })
 }
