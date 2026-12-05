@@ -241,7 +241,7 @@ pub fn apply_coverage(
     paint: &Region,
     blend: BlendMode,
 ) -> Rect {
-    composite_coverage(target, &CoverageMix { rect, cov, opacity, selection, lock_transparency }, paint, blend, false, false)
+    composite_coverage(target, &CoverageMix { rect, cov, opacity, selection, lock_transparency }, paint, blend, false, false, None)
 }
 
 /// [`apply_coverage`] for the History Brush (#14701): in Normal mode the paint image *replaces*
@@ -259,17 +259,32 @@ pub fn restore_coverage(
     paint: &Region,
     blend: BlendMode,
 ) -> Rect {
-    composite_coverage(target, &CoverageMix { rect, cov, opacity, selection, lock_transparency }, paint, blend, true, false)
+    composite_coverage(target, &CoverageMix { rect, cov, opacity, selection, lock_transparency }, paint, blend, true, false, None)
+}
+
+/// [`restore_coverage`] in Dissolve mode for Indexed Color and Bitmap documents (#17839): each
+/// pixel is either left alone or replaced by its whole source pixel with probability
+/// `cov × opacity × selection`, never blended.
+pub fn restore_coverage_dissolve(target: &mut Surface, mix: &CoverageMix<'_>, paint: &Region, seed: u64) -> Rect {
+    composite_coverage(target, mix, paint, BlendMode::Dissolve, true, false, Some(seed))
 }
 
 /// [`restore_coverage`] with a 50 % all-or-nothing threshold for Indexed Color and Bitmap
 /// documents (#17837): pixels whose effective weight `cov × opacity × selection` is below 0.5 are
 /// left untouched; pixels at 0.5 or above composite at full weight `1.0`, never partially blended.
 pub fn restore_coverage_threshold(target: &mut Surface, mix: &CoverageMix<'_>, paint: &Region, blend: BlendMode) -> Rect {
-    composite_coverage(target, mix, paint, blend, true, true)
+    composite_coverage(target, mix, paint, blend, true, true, None)
 }
 
-fn composite_coverage(target: &mut Surface, mix: &CoverageMix<'_>, paint: &Region, blend: BlendMode, replace: bool, threshold: bool) -> Rect {
+fn composite_coverage(
+    target: &mut Surface,
+    mix: &CoverageMix<'_>,
+    paint: &Region,
+    blend: BlendMode,
+    replace: bool,
+    threshold: bool,
+    dissolve_seed: Option<u64>,
+) -> Rect {
     let CoverageMix { rect, cov, opacity, selection, lock_transparency } = *mix;
     if rect.is_empty() {
         return Rect::EMPTY;
@@ -304,12 +319,18 @@ fn composite_coverage(target: &mut Surface, mix: &CoverageMix<'_>, paint: &Regio
         } else if k <= 0.0 {
             continue;
         }
+        if let Some(seed) = dissolve_seed {
+            if crate::rng::hash2(x, y, seed) >= k {
+                continue;
+            }
+            k = 1.0;
+        }
         let px = &mut region[i * n..(i + 1) * n];
         if lock_transparency && a.is_some_and(|a| px[a] <= 0.0) {
             continue;
         }
         let src = paint.px(x, y);
-        if blend == BlendMode::Normal {
+        if blend == BlendMode::Normal || dissolve_seed.is_some() {
             match a {
                 Some(a) if replace && !lock_transparency => mix_premultiplied(px, src, a, k),
                 _ => over_native(&fmt, px, src, k, lock_transparency),
@@ -778,8 +799,8 @@ mod tests {
         assert!(ctx.footprint(&d, 0).mods.is_none(), "the plain footprint pays no second pass");
         let asked = ctx.footprint_with_mods(&d, 0);
         assert!(asked.mods.is_some(), "the asked footprint carries the wet modulation");
-        // At a dab's centre Wet Edges keep half the paint: wet factor 0.5 times the dab's alpha.
-        assert_eq!(asked.modulated_at(40, 40), 0.25);
+        // At a dab's centre Wet Edges keep 59 % of the paint (#17316): that factor times the dab's alpha.
+        assert_eq!(asked.modulated_at(40, 40), 0.59 * 0.5);
         // A brush with neither modulation keeps no map even when asked: factor 1, the dab's alpha.
         let plain = crate::BrushContext::new(&BrushSettings::default());
         assert!(plain.footprint_with_mods(&d, 0).mods.is_none(), "no modulation on this brush");
