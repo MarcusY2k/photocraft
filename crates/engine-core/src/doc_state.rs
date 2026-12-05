@@ -32,8 +32,8 @@ pub struct DocState {
     /// Channels panel: targeted channel and eye toggles (view state, not history).
     pub channel_view: channel_cmds::ChannelView,
     /// The channel views undo brings back, by the step they belong to: the ids of the history
-    /// states New Channel or Calculations started from and made (#14683). View state, not history.
-    pub(crate) undo_channel_views: Vec<(u64, u64, channel_cmds::ChannelView)>,
+    /// states New Channel or Calculations started from and made (#14683), and the view a step left when redo brings it back. View state, not history.
+    pub(crate) undo_channel_views: Vec<(u64, u64, channel_cmds::ChannelView, Option<channel_cmds::ChannelView>)>,
     /// The painting symmetry undo brings back, by the step it belongs to: the ids of the history
     /// states Delete Path started from and made, when the path deleted was its source (#17384).
     /// Tool state, not history.
@@ -579,6 +579,8 @@ impl Default for ToolState {
 pub struct CopiedStyle {
     pub effects: photocraft_doc::Effects,
     pub blend: photocraft_color::BlendMode,
+    /// The layer opacity set by Paste Layer Style.
+    pub opacity: f32,
     pub fill: f32,
     pub advanced: photocraft_doc::AdvancedBlending,
     pub blend_if: photocraft_doc::BlendIf,

@@ -53,6 +53,15 @@ pub(super) fn healing_brush(s: &mut Session, p: &Value) -> Result<Value> {
     if s.active().is_some_and(|st| st.doc.mode == photocraft_color::ColorMode::Indexed) {
         return Err(EngineError::Other(INDEXED_REFUSAL.into()));
     }
+    // Shared Clone Source mapping defaults to the Clone Stamp's Aligned setting. Apply
+    // Healing's default to both resolution and successful-anchor bookkeeping. The UI
+    // supplies a bool, so its ordinary stroke path does not copy the parameter object.
+    let defaulted = p.as_object().filter(|fields| fields.get("aligned").and_then(Value::as_bool).is_none()).map(|fields| {
+        let mut fields = fields.clone();
+        fields.insert("aligned".into(), Value::Bool(false));
+        Value::Object(fields)
+    });
+    let p = defaulted.as_ref().unwrap_or(p);
     let (stroke, id) = parse_brush(s, p, CMD)?;
     reject_huge_stroke(CMD, &stroke)?;
     let which = sample_layers(p, CMD)?;
@@ -62,7 +71,7 @@ pub(super) fn healing_brush(s: &mut Session, p: &Value) -> Result<Value> {
     // healing solve, composited through `mode` (Normal). It is the command's word, not a blend
     // mode; `blend_param` already accepted it for this command alone.
     let replace = p.get("mode").and_then(Value::as_str) == Some("replace");
-    let aligned = flag(p, "aligned", true);
+    let aligned = flag(p, "aligned", false);
     let map = clone_mapping(s, p, &stroke, CMD)?;
     let off = map.offset();
     let dmg = run_stroke(s, "Healing Brush", id, p, |pre, surf, sel, lock| {
@@ -184,6 +193,12 @@ pub(super) fn history_source(s: &Session, id: Option<LayerId>, p: &Value, cmd: &
     }
 }
 
+/// Whether a History Brush stroke scatters whole source pixels (#17839): Dissolve on pixels in an
+/// Indexed Color or Bitmap document. The commit and the live stroke share this condition.
+pub(super) fn history_brush_scatters(mode: BlendMode, p: &Value, doc_mode: photocraft_color::ColorMode) -> bool {
+    mode == BlendMode::Dissolve && super::targets_pixels(p) && matches!(doc_mode, photocraft_color::ColorMode::Indexed | photocraft_color::ColorMode::Bitmap)
+}
+
 /// The History Brush has the same restricted blend modes as Fill in Indexed and Bitmap documents.
 pub fn history_brush_greyed_modes(mode: photocraft_color::ColorMode) -> &'static [BlendMode] {
     use photocraft_color::{ColorMode, SampleType};
@@ -285,6 +300,12 @@ pub(super) fn history_brush(s: &mut Session, p: &Value) -> Result<Value> {
                 set_alpha(surf, dmg, Some(kept));
             }
             Ok(dmg)
+        } else if history_brush_scatters(mode, p, pre.mode) {
+            // #17839: in Indexed Color and Bitmap documents, Dissolve scatters whole source pixels
+            // with probability coverage × opacity instead of blending.
+            let mix =
+                photocraft_paint::retouch::CoverageMix { rect: bounds, cov: &cov, opacity: stroke.brush.opacity, selection: sel, lock_transparency: lock };
+            Ok(photocraft_paint::retouch::restore_coverage_dissolve(surf, &mix, &paint, stroke.brush.seed))
         } else {
             Ok(restore_coverage(surf, bounds, &cov, stroke.brush.opacity, sel, lock, &paint, mode))
         }
@@ -456,6 +477,10 @@ pub(super) fn spot_healing(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "heal_indexed_tests.rs"]
 mod heal_indexed_tests;
+
+#[cfg(test)]
+#[path = "history_brush_dissolve_tests.rs"]
+mod history_brush_dissolve_tests;
 
 #[cfg(test)]
 #[path = "history_brush_transparency_tests.rs"]
