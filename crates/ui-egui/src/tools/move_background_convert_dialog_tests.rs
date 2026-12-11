@@ -74,9 +74,10 @@ fn a_background_under_another_layer_keeps_the_existing_lock_alert() {
     app.run("layer.select", json!({"layer": id})).unwrap();
     let before = app.session.active().unwrap().history.past_len();
     assert!(drag_until_held(&mut app).is_none());
+    // A Background below another layer shows its lock alert on release.
+    release(&mut app);
     let alert = app.framework.dialogs.get::<HostedAlert>().unwrap().json_fields().unwrap();
     assert_eq!(alert["message"], MESSAGE);
-    release(&mut app);
     assert!(alerts::prompt_tagged::<BackgroundTarget>(&app).is_none());
     assert_eq!(app.session.active().unwrap().history.past_len(), before);
 }
