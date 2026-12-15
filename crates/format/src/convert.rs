@@ -141,6 +141,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             color: t.color,
             transform: t.transform,
             cache: t.cache.as_ref().map(|s| surface_m(s, sink)),
+            cache_from_file: t.cache_from_file,
             psd_raw: opt_blob(&t.psd_raw, sink),
             runs: t.runs.clone(),
             paragraphs: t.paragraphs.clone(),
@@ -181,6 +182,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
                 SmartSource::Linked { path } => SmartSourceM::Linked { path: path.clone() },
             },
             vector_preview: s.vector_preview.as_ref().map(|preview| VectorPreviewM { source_hash: preview.source_hash, svg: sink.blob(&preview.svg) }),
+            svgz_as_vector: s.svgz_as_vector,
             transform: s.transform,
             smart_filters: s.smart_filters.clone(),
             cache: s.cache.as_ref().map(|c| surface_m(c, sink)),
@@ -195,6 +197,7 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             }),
             warp: s.warp.clone(),
             stack_mode: s.stack_mode,
+            interpolation: s.interpolation,
             perspective: s.perspective,
         },
     };
@@ -259,6 +262,7 @@ pub(crate) fn doc_m(d: &Document, sink: &mut dyn Sink) -> Result<DocM> {
     Ok(DocM {
         id: d.id.0,
         name: d.name.clone(),
+        committed_recovery: None,
         size: d.size,
         resolution_dpi: d.resolution_dpi,
         mode: d.mode,
@@ -278,11 +282,16 @@ pub(crate) fn doc_m(d: &Document, sink: &mut dyn Sink) -> Result<DocM> {
             psd_global_blocks: d.metadata.psd_global_blocks.iter().map(|(s, k, b)| (hex(s), hex(k), sink.blob(b))).collect(),
         },
         global_light: d.global_light,
-        paths: d.paths.iter().map(|p| NamedPathM { name: p.name.clone(), path: p.path.clone(), psd_raw: opt_blob(&p.psd_raw, sink) }).collect(),
+        paths: d
+            .paths
+            .iter()
+            .map(|p| NamedPathM { name: p.name.clone(), path: p.path.clone(), psd_raw: opt_blob(&p.psd_raw, sink), symmetry: p.symmetry.clone() })
+            .collect(),
         work_path: d.work_path.clone(),
         clipping_path: d.clipping_path.clone(),
         quick_mask: d.quick_mask.as_ref().map(|c| channel_m(c, sink, false)),
         quick_mask_unselected: d.quick_mask_unselected,
+        mask_overlay: d.mask_overlay,
         patterns: d
             .patterns
             .iter()
@@ -449,17 +458,17 @@ impl Loader<'_> {
         let mut states = Vec::with_capacity(m.states.len());
         for s in &m.states {
             let appearance = match &s.appearance {
-                Some(a) => Some(CompAppearance {
-                    blend: a.blend,
-                    opacity: a.opacity,
-                    fill_opacity: a.fill_opacity,
-                    effects: Effects {
-                        enabled: a.effects.enabled,
-                        items: a.effects.items.clone(),
-                        psd_raw: self.opt_blob(&a.effects.psd_raw)?,
-                        reference: a.effects.reference,
-                    },
-                }),
+                Some(a) => {
+                    // Same normalisation as a live layer's effects on load (see `layer_with`).
+                    let mut items = a.effects.items.clone();
+                    photocraft_doc::sort_effects_canonical(&mut items);
+                    Some(CompAppearance {
+                        blend: a.blend,
+                        opacity: a.opacity,
+                        fill_opacity: a.fill_opacity,
+                        effects: Effects { enabled: a.effects.enabled, items, psd_raw: self.opt_blob(&a.effects.psd_raw)?, reference: a.effects.reference },
+                    })
+                }
                 None => None,
             };
             // States of layers deleted before the save keep their (now dangling) id, which
@@ -507,23 +516,37 @@ impl Loader<'_> {
             }
             ContentM::Adjustment { adjustment } => LayerContent::Adjustment(adjustment.clone()),
             ContentM::Fill { fill } => LayerContent::Fill(fill.clone()),
-            ContentM::Text { text, font_family, size_pt, color, transform, cache, psd_raw, runs, paragraphs, shape, orientation, antialias, warp } => {
-                LayerContent::Text(TextLayer {
-                    text: text.clone(),
-                    font_family: font_family.clone(),
-                    size_pt: *size_pt,
-                    color: *color,
-                    transform: *transform,
-                    cache: self.opt_surface(cache)?,
-                    psd_raw: self.opt_blob(psd_raw)?,
-                    runs: runs.clone(),
-                    paragraphs: paragraphs.clone(),
-                    shape: shape.clone(),
-                    orientation: *orientation,
-                    antialias: *antialias,
-                    warp: warp.clone(),
-                })
-            }
+            ContentM::Text {
+                text,
+                font_family,
+                size_pt,
+                color,
+                transform,
+                cache,
+                cache_from_file,
+                psd_raw,
+                runs,
+                paragraphs,
+                shape,
+                orientation,
+                antialias,
+                warp,
+            } => LayerContent::Text(TextLayer {
+                text: text.clone(),
+                font_family: font_family.clone(),
+                size_pt: *size_pt,
+                color: *color,
+                transform: *transform,
+                cache: self.opt_surface(cache)?,
+                cache_from_file: *cache_from_file,
+                psd_raw: self.opt_blob(psd_raw)?,
+                runs: runs.clone(),
+                paragraphs: paragraphs.clone(),
+                shape: shape.clone(),
+                orientation: *orientation,
+                antialias: *antialias,
+                warp: warp.clone(),
+            }),
             ContentM::Shape { fill, cache, psd_raw, path, stroke, use_aligned_rendering, live, arrow_live, triangle_live, density, feather } => {
                 LayerContent::Shape(ShapeLayer {
                     path: path.clone(),
@@ -546,6 +569,7 @@ impl Loader<'_> {
                 contents_id,
                 source,
                 vector_preview,
+                svgz_as_vector,
                 transform,
                 smart_filters,
                 cache,
@@ -554,6 +578,7 @@ impl Loader<'_> {
                 filter_mask,
                 warp,
                 stack_mode,
+                interpolation,
                 perspective,
             } => LayerContent::Smart(SmartObject {
                 contents_id: self.contents_id(*contents_id, source),
@@ -561,6 +586,7 @@ impl Loader<'_> {
                     SmartSourceM::Embedded { file_name, blob } => SmartSource::Embedded { file_name: file_name.clone(), bytes: self.fetch.blob(blob)? },
                     SmartSourceM::Linked { path } => SmartSource::Linked { path: path.clone() },
                 },
+                svgz_as_vector: *svgz_as_vector,
                 vector_preview: match vector_preview {
                     // A display-only preview must not prevent recovery of the native source
                     // and cached pixels if its optional blob is missing or damaged.
@@ -586,6 +612,7 @@ impl Loader<'_> {
                 },
                 warp: warp.clone().filter(|w| w.mesh.as_ref().is_none_or(|m| m.is_valid())),
                 stack_mode: *stack_mode,
+                interpolation: *interpolation,
                 perspective: perspective.filter(|p| p.iter().all(|v| v.is_finite())),
             }),
         };
@@ -615,11 +642,12 @@ impl Loader<'_> {
             mask,
             vector_mask: m.vector_mask.clone(),
             frame: frame.map(Box::new),
-            effects: Effects {
-                enabled: m.effects.enabled,
-                items: m.effects.items.clone(),
-                psd_raw: self.opt_blob(&m.effects.psd_raw)?,
-                reference: m.effects.reference,
+            effects: {
+                // A bundle saved before effects became canonical can hold them in add order; the
+                // open normalises to Photoshop's canonical list order, as the PSD import does.
+                let mut items = m.effects.items.clone();
+                photocraft_doc::sort_effects_canonical(&mut items);
+                Effects { enabled: m.effects.enabled, items, psd_raw: self.opt_blob(&m.effects.psd_raw)?, reference: m.effects.reference }
             },
             label: m.label,
             content,
@@ -685,7 +713,7 @@ impl Loader<'_> {
         }
         let mut paths = Vec::with_capacity(m.paths.len());
         for p in &m.paths {
-            paths.push(NamedPath { name: p.name.clone(), path: p.path.clone(), psd_raw: self.opt_blob(&p.psd_raw)? });
+            paths.push(NamedPath { name: p.name.clone(), path: p.path.clone(), psd_raw: self.opt_blob(&p.psd_raw)?, symmetry: p.symmetry.clone() });
         }
         let mut patterns = Vec::with_capacity(m.patterns.len());
         for p in &m.patterns {
@@ -751,6 +779,8 @@ impl Loader<'_> {
             clipping_path: m.clipping_path.clone(),
             quick_mask,
             quick_mask_unselected: m.quick_mask_unselected,
+            // An opacity outside 0..1 is damage: the session's value applies instead.
+            mask_overlay: m.mask_overlay.filter(|o| (0.0..=1.0).contains(&o.opacity)),
             patterns,
             color_table: m.color_table.clone(),
             color_indices: None,
