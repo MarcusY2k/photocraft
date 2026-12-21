@@ -41,8 +41,10 @@ impl Hyphens {
             return None;
         }
         // A widened point that no longer ends its line had no room for its hyphen there.
+        // `bare`, `lost` and the points are ascending (lines run in text order), so each lookup is
+        // a binary search: a long paragraph with many line-ending points stays linear per pass.
         let lost: Vec<usize> = self.ends.iter().map(|e| e.0).filter(|p| ends.binary_search_by_key(p, |e| e.0).is_err()).collect();
-        let points = self.points.iter().copied().filter(|p| !lost.contains(p) && !bare.contains(p)).collect();
+        let points = self.points.iter().copied().filter(|p| lost.binary_search(p).is_err() && bare.binary_search(p).is_err()).collect();
         Some(Hyphens { points, ends })
     }
 }
