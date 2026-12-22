@@ -18,6 +18,8 @@ use crate::PhotocraftApp;
 
 #[path = "black_white_layer_history_merge_tests.rs"]
 mod black_white_layer_history_merge_tests;
+#[path = "clarity_dehaze_ui_tests.rs"]
+mod clarity_dehaze_ui_tests;
 #[path = "../color_balance_layer_reset_tests.rs"]
 mod color_balance_layer_reset_tests;
 #[path = "grain_controls_tests.rs"]
@@ -26,6 +28,8 @@ mod grain_controls_tests;
 mod history_merge_tests;
 #[path = "../../panels/invert_layer_properties_text_tests.rs"]
 mod invert_layer_properties_text_tests;
+#[path = "levels_auto_brightness_contrast_ui_tests.rs"]
+mod levels_auto_brightness_contrast_ui_tests;
 #[path = "levels_auto_history_tests.rs"]
 mod levels_auto_history_tests;
 #[path = "photo_filter_layer_history_merge_tests.rs"]
@@ -48,7 +52,7 @@ fn refused_layer(mode: &str, depth: u32, kind: &str) -> bool {
         || (kind == "vibrance" && depth == 32)
 }
 
-const ALL_KINDS: [&str; 17] = [
+const ALL_KINDS: [&str; 18] = [
     "brightnessContrast",
     "levels",
     "curves",
@@ -65,11 +69,12 @@ const ALL_KINDS: [&str; 17] = [
     "gradientMap",
     "selectiveColor",
     "colorLookup",
+    "clarityDehaze",
     "grain",
 ];
 
 /// Kinds whose Properties editor has a slider; `every_adjustment_control_family_edits_through_properties` drags the first one.
-const SLIDER_KINDS: [&str; 12] = [
+const SLIDER_KINDS: [&str; 13] = [
     "brightnessContrast",
     "exposure",
     "vibrance",
@@ -81,6 +86,7 @@ const SLIDER_KINDS: [&str; 12] = [
     "posterize",
     "threshold",
     "selectiveColor",
+    "clarityDehaze",
     "grain",
 ];
 
@@ -188,6 +194,7 @@ fn non_default_edit(kind: &str, mode: &str) -> Option<serde_json::Value> {
         "gradientMap" => json!({"reverse": true}),
         "selectiveColor" => json!({"reds": [15, -10, 5, 0]}),
         "colorLookup" => json!({"lut": "warm"}),
+        "clarityDehaze" => json!({"clarity": 30, "dehaze": 20}),
         "grain" => json!({"amount": 40}),
         other => panic!("unhandled adjustment kind: {other}"),
     })
@@ -326,7 +333,7 @@ fn every_adjustment_layer_converts_and_composites_in_every_document_setting() {
 }
 
 /// Issue #12 / #15940: every adjustment kind opens in the Properties panel on an `rgb@8` document.
-/// The 12 `SLIDER_KINDS` and `gradientMap` (Reverse) take a real pointer gesture, checked for a layer
+/// The 13 `SLIDER_KINDS` and `gradientMap` (Reverse) take a real pointer gesture, checked for a layer
 /// change, one history step and the end of the preview. The other kinds are only checked for what
 /// their editor shows: `levels` (Set White Point), `curves` (`Input`/`Output`), `colorLookup`
 /// (`3D LUT File`) and `invert` (its no-options note, adjustment header and actions). Other modes and depths do not boot the app:
@@ -334,6 +341,8 @@ fn every_adjustment_layer_converts_and_composites_in_every_document_setting() {
 #[test]
 fn every_adjustment_control_family_edits_through_properties() {
     let mut h = app_harness(ALL_KINDS[0], "rgb", 8);
+    // The kinds share one document: past the default limit the oldest state would go and the count stay.
+    h.state_mut().session.active_mut().unwrap().history.max_states = 200;
     for (i, kind) in ALL_KINDS.into_iter().enumerate() {
         if i > 0 {
             let (previous, _) = layer(&h);
@@ -476,6 +485,36 @@ fn color_balance_of(a: &Adjustment) -> ([f32; 3], [f32; 3], [f32; 3], bool) {
 /// The tone radio Color Balance shows as chosen.
 fn shown_tone(h: &Harness<'_, Box<PhotocraftApp>>) -> Option<&'static str> {
     ["Shadows", "Midtones", "Highlights"].into_iter().find(|name| h.query_all_by_label(name).any(|n| n.accesskit_node().toggled() == Some(Toggled::True)))
+}
+
+#[test]
+fn color_balance_properties_checkbox_is_used_by_menu_and_layer_footer_creation() {
+    let mut h = app_harness("colorBalance", "rgb", 8);
+    let (first, adjustment) = layer(&h);
+    assert!(color_balance_of(&adjustment).3);
+    h.get_by_role_and_label(Role::CheckBox, "Preserve Luminosity").click();
+    h.run_steps(4);
+    assert!(!color_balance_of(&layer(&h).1).3, "the Properties checkbox committed");
+
+    let ctx = h.ctx.clone();
+    crate::menus::invoke(h.state_mut(), &ctx, "layer.newAdjustmentLayer.colorBalance", json!({})).unwrap();
+    // The menu entry asks with the New Layer step first; OK makes the layer.
+    let step = h.state().framework.dialogs.stack().top().expect("the New Layer step is open");
+    crate::dialogs::confirm(h.state_mut(), &ctx, step).unwrap();
+    h.run_steps(5);
+    let (second, adjustment) = layer(&h);
+    assert_ne!(second, first);
+    assert_eq!(color_balance_of(&adjustment), ([0.0; 3], [0.0; 3], [0.0; 3], false));
+    h.get_by_role_and_label(Role::CheckBox, "Preserve Luminosity").click();
+    h.run_steps(4);
+    assert!(color_balance_of(&layer(&h).1).3);
+    h.get_by_role_and_label(Role::Button, "Create new fill or adjustment layer").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::MenuItem, "Color Balance").click();
+    h.run_steps(5);
+    let (third, adjustment) = layer(&h);
+    assert_ne!(third, second);
+    assert_eq!(color_balance_of(&adjustment), ([0.0; 3], [0.0; 3], [0.0; 3], true));
 }
 
 /// Color Balance in Properties: consecutive edits and Reset share one History step.
