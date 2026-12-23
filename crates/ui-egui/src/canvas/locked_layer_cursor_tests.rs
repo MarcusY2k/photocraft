@@ -73,10 +73,6 @@ fn a_type_layer_blocks_brush_and_bucket_and_their_clicks_still_ask_to_rasterize(
         assert_eq!(h.state().session.active().unwrap().history.past_len(), before, "{tool:?}");
         assert_eq!(cursor, BLOCKED, "{tool:?}");
     }
-    let mut h = pixel_layer();
-    let eraser = image_cursor(&mut h, Tool::Eraser);
-    h.state_mut().run("type.create", json!({"x": 40, "y": 60, "text": "Type"})).unwrap();
-    assert_eq!(image_cursor(&mut h, Tool::Eraser), eraser);
 }
 
 #[test]
@@ -103,7 +99,7 @@ fn locked_pixel_clicks_keep_their_refusal_and_history() {
 }
 
 #[test]
-fn hidden_layers_partial_locks_and_groups_keep_each_tools_normal_cursor() {
+fn hidden_layers_and_partial_locks_keep_each_tools_normal_cursor_and_a_locked_group_blocks() {
     let mut h = pixel_layer();
     let normal = TOOLS.map(|tool| image_cursor(&mut h, tool));
     for lock in ["pixels", "transparency", "position"] {
@@ -118,7 +114,7 @@ fn hidden_layers_partial_locks_and_groups_keep_each_tools_normal_cursor() {
 
     h.state_mut().run("layer.new.group", json!({})).unwrap();
     h.state_mut().run("layer.lockLayers", json!({"all": true})).unwrap();
-    assert_eq!(TOOLS.map(|tool| image_cursor(&mut h, tool)), normal, "locked group itself");
+    assert_eq!(TOOLS.map(|tool| image_cursor(&mut h, tool)), [BLOCKED; 3], "locked group itself");
 }
 
 #[test]

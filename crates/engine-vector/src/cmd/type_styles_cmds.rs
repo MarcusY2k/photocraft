@@ -17,7 +17,7 @@ use photocraft_doc::{Document, LayerContent, LayerId, TextLayer, TextStyles};
 use serde_json::{Map, Value, json};
 
 use crate::commands::CommandSpec;
-use crate::type_cmds::{apply_char_props, apply_para_props, check_list, check_list_marker, refresh_at};
+use crate::type_cmds::{apply_char_props, apply_para_props, check_list, check_list_marker, check_size_tracking, refresh_at, type_size_in_range};
 use crate::{EngineError, Result, Session};
 
 const FAMILY: &str = photocraft_text::fonts::DEFAULT_FAMILY;
@@ -162,6 +162,15 @@ fn parse_attrs(cmd: &str, v: &Value) -> Result<(StyleAttrs, StyleAttrs)> {
     let char_keys: HashSet<String> = ts::char_attrs(&CharStyle::default()).keys().cloned().collect();
     let para_keys: HashSet<String> = ts::para_attrs(&ParagraphStyle::default()).keys().cloned().collect();
     let (mut c, mut pa, mut friendly) = (Map::new(), Map::new(), Map::new());
+    // `type.setStyle` refuses a size outside the type size range; a style does the same instead of clamping it.
+    if let Some(x) = obj.get("size") {
+        check_size_tracking(&serde_json::json!({ "size": x })).map_err(|m| bad(cmd, m))?;
+    }
+    if let Some(x) = obj.get("size_pt")
+        && !x.as_f64().is_some_and(type_size_in_range)
+    {
+        return Err(bad(cmd, "size_pt must be between 0.01 and 1296 pt"));
+    }
     for (k, x) in obj {
         // Names shared by the model and the panels (`color`, `align`, `caps`, …) are read as
         // model values when they parse as such, else as panel values ("#ff0000", "center").
@@ -436,24 +445,46 @@ fn styles(s: &Session) -> Result<TextStyles> {
 }
 
 fn char_json(d: &CharacterStyleDef, styles: &TextStyles) -> Value {
-    json!({ "id": d.id, "name": d.name, "attrs": d.attrs, "resolved": styles.resolve_char(None, Some(d.id), FAMILY) })
+    json!({ "id": d.id, "name": d.name, "attrs": d.attrs, "resolved": styles.resolve_char_def(None, Some(d), FAMILY) })
 }
 
 fn para_json(d: &ParagraphStyleDef, styles: &TextStyles) -> Value {
-    json!({ "id": d.id, "name": d.name, "paragraphAttrs": d.para_attrs, "characterAttrs": d.char_attrs, "resolved": { "paragraph": styles.resolve_para(Some(d.id)), "character": styles.resolve_char(Some(d.id), None, FAMILY) } })
+    json!({ "id": d.id, "name": d.name, "paragraphAttrs": d.para_attrs, "characterAttrs": d.char_attrs, "resolved": { "paragraph": styles.resolve_para_def(Some(d)), "character": styles.resolve_char_def(Some(d), None, FAMILY) } })
+}
+
+/// Styles with an id already seen are dropped (id lookups resolve to the first, so the first wins)
+/// and named in `warnings`. `listed` is the id of the entry the list starts with (Basic Paragraph,
+/// or No Character Style), which is always id 0 (`para_style(0)` is Basic Paragraph whatever id
+/// its definition stores): a stored style with that id could never be selected either.
+fn first_by_id<'a, T>(defs: &'a [T], listed: u32, id: impl Fn(&T) -> u32, name: impl Fn(&T) -> &str, warnings: &mut Vec<String>) -> Vec<&'a T> {
+    let mut seen = HashSet::from([listed]);
+    let mut out = Vec::new();
+    for d in defs {
+        if seen.insert(id(d)) {
+            out.push(d);
+        } else {
+            warnings.push(format!("duplicate style id {} (`{}`) ignored: the first style with that id wins", id(d), name(d)));
+        }
+    }
+    out
 }
 
 fn list(s: &Session, p: &Value, paragraph: bool) -> Result<Value> {
     let st = styles(s)?;
     let cur = current(s, p);
+    let mut warnings = Vec::new();
     Ok(if paragraph {
-        let mut v = vec![para_json(&st.basic, &st)];
-        v.extend(st.paragraph.iter().map(|d| para_json(d, &st)));
-        json!({ "styles": v, "current": cur })
+        // Basic Paragraph is addressed by id 0, not by the id its definition happens to store: a
+        // stored style with that id is a different, selectable style.
+        let mut basic = para_json(&st.basic, &st);
+        basic["id"] = json!(0);
+        let mut v = vec![basic];
+        v.extend(first_by_id(&st.paragraph, 0, |d| d.id, |d| &d.name, &mut warnings).into_iter().map(|d| para_json(d, &st)));
+        json!({ "styles": v, "current": cur, "warnings": warnings })
     } else {
         let mut v = vec![json!({ "id": 0, "name": ts::NO_CHARACTER_STYLE, "attrs": {} })];
-        v.extend(st.character.iter().map(|d| char_json(d, &st)));
-        json!({ "styles": v, "current": cur })
+        v.extend(first_by_id(&st.character, 0, |d| d.id, |d| &d.name, &mut warnings).into_iter().map(|d| char_json(d, &st)));
+        json!({ "styles": v, "current": cur, "warnings": warnings })
     })
 }
 
@@ -780,7 +811,7 @@ macro_rules! style_specs {
                 label: concat!("List ", $noun, " Styles"),
                 menu: &[],
                 shortcut: None,
-                params: concat!("{", target_doc!(), r#"} → {"styles":[{"id","name",attributes,"resolved"}],"current":{"character":id|null (mixed),"characterOverride":bool,"paragraph":id|null,"paragraphOverride":bool}}"#),
+                params: concat!("{", target_doc!(), r#"} → {"styles":[{"id","name",attributes,"resolved"}],"current":{"character":id|null (mixed),"characterOverride":bool,"paragraph":id|null,"paragraphOverride":bool},"warnings":[string] (a style whose id repeats an earlier one is left out and named)}"#),
                 enabled: has_doc,
                 journal: false,
                 run: |s, p| list(s, p, $paragraph),

@@ -240,9 +240,49 @@ pub(crate) fn alt_loads_mixer(tool: Tool, mods: craft::keymap::Mods) -> bool {
     mods.alt && !mods.ctrl && tool == Tool::MixerBrush
 }
 
+/// Whether `tool` would paint the content of the active, shown type layer (#16815, #28274), in any mode and depth.
+/// Its mask, an alpha channel and Quick Mask keep each tool's own rule. The Gradient keeps its crosshair; the painting
+/// tools not listed here were not measured and keep their cursor, except the Brush and the Paint Bucket, which the last
+/// rule of [`paint_cursor_blocked`] covers.
+fn type_layer_blocks(app: &PhotocraftApp, tool: Tool) -> bool {
+    let measured = matches!(
+        tool,
+        Tool::Pencil
+            | Tool::Eraser
+            | Tool::CloneStamp
+            | Tool::PatternStamp
+            | Tool::Healing
+            | Tool::SpotHealing
+            | Tool::Remove
+            | Tool::MixerBrush
+            | Tool::HistoryBrush
+            | Tool::BackgroundEraser
+            | Tool::MagicEraser
+            | Tool::ColorReplacement
+            | Tool::Blur
+            | Tool::Smudge
+            | Tool::Dodge
+    );
+    let shown_type = || {
+        let state = app.session.active()?;
+        let path = state.doc.layers.index().path(state.active_layer?)?;
+        let layer = state.doc.layer_at(path)?;
+        Some(matches!(layer.content, photocraft_doc::LayerContent::Text(_)) && state.doc.shown_at(path))
+    };
+    measured && shown_type() == Some(true) && crate::brush_refusal::pixels_target(&super::paint_target(app))
+}
+
 /// An 8-bit RGB document: where the #19627 not-allowed targets were measured.
 fn rgb8(state: &photocraft_engine::DocState) -> bool {
     state.doc.mode == photocraft_doc::ColorMode::Rgb && state.doc.depth == photocraft_color::SampleType::U8
+}
+
+/// Whether `tool` would paint the pixels of the active group or artboard (#13090), shown, hidden or locked, in any
+/// mode and depth. A targeted mask, an alpha channel and Quick Mask keep each tool's own rule. The Gradient keeps its
+/// crosshair, and the Adjustment Brush paints a new layer's mask.
+pub(super) fn group_blocks(app: &PhotocraftApp, tool: Tool) -> bool {
+    let paints = (tool.is_brushlike() && tool != Tool::AdjustmentBrush) || matches!(tool, Tool::PaintBucket | Tool::MagicEraser | Tool::RedEye);
+    paints && crate::brush_refusal::group_pixels_targeted(app)
 }
 
 /// Whether the painting tool shows the not-allowed cursor for its current target. The Color
@@ -252,6 +292,10 @@ pub(super) fn paint_cursor_blocked(app: &PhotocraftApp) -> bool {
     use photocraft_doc::LayerContent;
 
     let tool = app.ui.tool;
+    // A group has no pixels of its own (#13090): the press is refused, so the cursor says so first.
+    if group_blocks(app, tool) {
+        return true;
+    }
     // These tools need a raster layer when painting the content of a Smart Object or fill layer
     // (#19625). A mask is a different target and keeps each tool's existing cursor rule.
     if matches!(
@@ -278,6 +322,19 @@ pub(super) fn paint_cursor_blocked(app: &PhotocraftApp) -> bool {
         && state.doc.shown_at(path)
         && state.selected_layers().len() == 1
         && super::paint_target(app).as_str() == Some("pixels")
+    {
+        return true;
+    }
+    // The press asks to rasterize a type layer (#28274), so the cursor says so first.
+    if type_layer_blocks(app, tool) {
+        return true;
+    }
+    // The Dodge, Burn, Sponge and Blur tools refuse Indexed Color and Bitmap documents with an alert
+    // (#12686); the cursor says so before the press (#12817), also with Alt held (Dodge and Burn swap,
+    // Blur becomes Sharpen: all refused). The Sharpen and Smudge tools' cursor was not measured.
+    // Any other mode goes on to the rules below.
+    if matches!(tool, Tool::Dodge | Tool::Burn | Tool::Sponge | Tool::Blur)
+        && app.session.active().is_some_and(|state| matches!(state.doc.mode, photocraft_color::ColorMode::Indexed | photocraft_color::ColorMode::Bitmap))
     {
         return true;
     }
@@ -465,8 +522,16 @@ mod object_selection_cursor_tests;
 mod neutral_cursor_tests;
 
 #[cfg(test)]
+#[path = "group_cursor_tests.rs"]
+mod group_cursor_tests;
+
+#[cfg(test)]
 #[path = "smart_fill_cursor_tests.rs"]
 mod smart_fill_cursor_tests;
+
+#[cfg(test)]
+#[path = "type_layer_cursor_tests.rs"]
+mod type_layer_cursor_tests;
 
 #[cfg(test)]
 #[path = "rectangle_alt_eyedropper_tests.rs"]
@@ -515,6 +580,10 @@ mod color_replacement_pixel_lock_cursor_tests;
 #[cfg(test)]
 #[path = "art_history_mode_cursor_tests.rs"]
 mod art_history_mode_cursor_tests;
+
+#[cfg(test)]
+#[path = "toning_mode_cursor_tests.rs"]
+mod toning_mode_cursor_tests;
 
 #[cfg(test)]
 #[path = "background_eraser_target_cursor_tests.rs"]
