@@ -154,7 +154,7 @@ pub(super) fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: DocumentT
             }
             DocumentTabsEvent::ContextMenu(request) => {
                 if let DocTab::View(key) = request.key {
-                    menu = Some((key, request.at));
+                    menu = Some((key, request.pointer.unwrap_or(request.at)));
                 }
             }
             _ => {}
@@ -374,7 +374,7 @@ pub(crate) fn tab_title_at(app: &PhotocraftApp, i: usize, zoom: f32) -> String {
     } else {
         String::new()
     };
-    format!("{} @ {}% ({layer}{mode}{mark}{preview}){saving}", titled_name(app, st), fmt_zoom(zoom))
+    format!("{} @ {}% ({layer}{mode}{mark}{preview}){saving}", titled_name(app, st), fmt_zoom(crate::i18n::framework_i18n(), zoom))
 }
 
 /// Whether the tab marks `st`'s profile as other than the working space: a tagged 8- or 16-bit RGB document whose
@@ -524,3 +524,7 @@ mod tab_unsaved_mark_spacing_tests;
 #[cfg(test)]
 #[path = "document_tab_background_title_tests.rs"]
 mod document_tab_background_title_tests;
+
+#[cfg(test)]
+#[path = "document_tab_zoom_separator_tests.rs"]
+mod document_tab_zoom_separator_tests;
