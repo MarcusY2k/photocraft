@@ -672,6 +672,9 @@ mod behind_clear_tests;
 mod partial_opacity_tests;
 
 #[cfg(test)]
+mod special_modes_opacity_tests;
+
+#[cfg(test)]
 mod mode_by_document_tests;
 
 #[cfg(test)]
@@ -711,6 +714,9 @@ mod fill_dissolve_opacity_rounding_tests;
 
 #[cfg(test)]
 mod indexed_palette_tests;
+
+#[cfg(test)]
+mod levels_cmyk_composite_tests;
 
 #[cfg(test)]
 mod multichannel_fill_tests;

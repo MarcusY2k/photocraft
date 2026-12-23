@@ -58,6 +58,10 @@ mod opening_zoom_ladder_tests;
 #[path = "hand_scroll_all_windows_tests.rs"]
 mod hand_scroll_all_windows_tests;
 
+#[cfg(test)]
+#[path = "eyedropper_drag_info_coordinates_tests.rs"]
+mod eyedropper_drag_info_coordinates_tests;
+
 /// Adds the time since `started` (ms), spent on `part` of this pass's picture, to `total`: what a Properties-panel drag
 /// step costs (`adjust_preview::live_drawn`).
 fn picture_cost(ctx: &egui::Context, total: &mut Option<f64>, part: &'static str, started: f64) {
@@ -244,6 +248,8 @@ pub(crate) fn navigation(app: &PhotocraftApp) -> NavigationOptions {
     options.trackpad_rotate = p.enhanced_controls.rotate_view_with_trackpad;
     options.touch_gestures = p.enhanced_controls.touch_gestures;
     options.rotate_all_windows = app.ui.tool_options.rotate_all_windows;
+    // H and a press below the fit zoom show the fit zoom until the release, as above it (#18847).
+    options.birds_eye_below_fit = true;
     options
 }
 
@@ -510,7 +516,13 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
                     let at = space.view.to_doc(pos);
                     [at.x, at.y]
                 });
-            let next = if primary { hovered } else { hovered.or(app.hover_doc) };
+            // An Eyedropper drag outside its view leaves the last point inside it on the Info panel (#27174). The
+            // release arrives in this pass's input before the tools run, so the button still held decides, not the
+            // gesture the host ends later in the pass.
+            let samples_outside = app.ui.tool == crate::state::Tool::Eyedropper
+                && ui.input(|i| i.pointer.any_down())
+                && app.canvas_tools.eyedropper.sampling_on(ui.ctx()) == Some(id);
+            let next = if primary && !samples_outside { hovered } else { hovered.or(app.hover_doc) };
             if app.hover_doc != next {
                 app.hover_doc = next;
                 // The Info panel may have already drawn earlier in this frame.
@@ -946,7 +958,10 @@ fn canvas_controls(
         let pointer = crate::direct_select::edits::PassPointer::of(&frame, &space.view);
         crate::direct_select::edits::apply(app, &shown.output, &shown.refs, app.ui.tool, frame.mods, pointer);
     }
-    crate::type_tool::canvas_controls(app, ui, rect, output);
+    // The active document's own canvas has the editor; its other views show the edit without one, and other documents nothing.
+    if app.session.active_index() == Some(host.idx) {
+        crate::type_tool::canvas_controls(app, ui, rect, output, primary);
+    }
     crate::type_path_placement::show(app, ui, rect);
     // Only the document's own canvas shows and drives the open Free Transform (production's `paint_primary_overlays`):
     // a New Window copy of the document shows no box, and its tool keeps its presses.
@@ -960,7 +975,8 @@ fn canvas_controls(
     crate::move_box::show(app, ui, rect);
     crate::move_hover::show(app, ui, rect, pointer);
     crate::move_distance::show(app, ui, rect, pointer);
-    crate::artboard_tool::show_overlay(app, ui, rect);
+    let own_canvas = primary && app.session.active_index() == Some(host.idx);
+    crate::artboard_tool::show_overlay(app, ui, rect, own_canvas);
     crate::frame_tool::show(app, ui, rect);
     crate::shape_controls::show(app, ui);
     let live = crate::gradient_ui::live_overlay::show(app, ui, rect, host);
