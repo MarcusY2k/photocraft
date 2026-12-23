@@ -72,6 +72,9 @@ const ARBITRARY_ANGLE_DECIMALS: u32 = 2;
 /// The decimals of Gaussian Blur's Radius: its smallest radius is 0.1 px.
 const GAUSSIAN_BLUR_RADIUS_DECIMALS: u32 = 1;
 
+/// The decimals of Feather's radius, as typed, shown and sent (#27210).
+const FEATHER_RADIUS_DECIMALS: usize = 1;
+
 const HDR_TONING: &str = "image.adjustments.hdrToning";
 const SHADOWS_HIGHLIGHTS: &str = "image.adjustments.shadowsHighlights";
 
@@ -598,14 +601,16 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             if document_derived(command, &p.key) {
                 p = p.not_remembered();
             }
-            // Global Light's Altitude takes whole degrees, as its Angle does (#14980).
-            if command == "layer.layerStyle.globalLight" && p.key == "altitude" {
+            // Global Light's Altitude takes whole degrees, as its Angle does (#14980). Expand grows by whole pixels, so
+            // its slider stops on them (#26983).
+            if (command == "layer.layerStyle.globalLight" && p.key == "altitude") || (command == "select.modify.expand" && p.key == "radius") {
                 p = p.decimals(0);
             }
             // Gaussian Blur takes tenths of a pixel (its command runs 0.1 to 1000), not whole pixels (#21811).
             if command == "filter.blur.gaussianBlur" && p.key == "radius" {
                 p = p.decimals(GAUSSIAN_BLUR_RADIUS_DECIMALS);
             }
+            p = feather_radius_row(command, p);
             if command == "image.rotation.arbitrary" && p.key == "angle" {
                 p = p.decimals(ARBITRARY_ANGLE_DECIMALS);
             }
@@ -616,6 +621,7 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
                     _ => p,
                 };
             }
+            name_feather_row(command, &mut p);
             if p.key == "seed" && matches!(p.kind, ParamKind::Int { .. }) {
                 p = p.randomize();
             }
@@ -654,6 +660,14 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
         list.insert(0, custom_shape_preview_row(app, crate::menus::targeted_custom_shape_path(app).as_deref()));
     }
     rows::custom_rows(app, command, &mut list);
+    // Proof Setup: Black Point Compensation has no meaning with the absolute intent, so it is greyed and unchecked (#27942).
+    if command == "view.proofSetup" {
+        for param in &mut list {
+            if param.key == "bpc" {
+                *param = param.clone().enabled_when_in("intent", ["perceptual", "relative", "saturation"]).disabled_value(false);
+            }
+        }
+    }
     if command == CONVERT_PROFILE && convert_profile_option_state(app).is_some() {
         for param in &mut list {
             if param.key == "dither" {
@@ -849,6 +863,11 @@ fn captured_target(app: &PhotocraftApp, command: &str, spec_dialog: bool) -> Opt
     }
 }
 
+/// A grid cell: a whole number, also when written as a decimal (`5.0`, as imported actions store it).
+fn grid_cell(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
+}
+
 /// `value` as the field of `param`, when the row can hold it.
 fn field_for(param: &Param, value: &Value) -> Option<FieldValue> {
     let field = match &param.kind {
@@ -859,7 +878,7 @@ fn field_for(param: &Param, value: &Value) -> Option<FieldValue> {
         ParamKind::Choice { .. } | ParamKind::Radio { .. } | ParamKind::Text { .. } | ParamKind::Pattern { .. } => {
             FieldValue::Text(value.as_str().map(str::to_owned).or_else(|| value.as_i64().map(|i| i.to_string()))?)
         }
-        ParamKind::Grid { .. } => FieldValue::Grid(value.as_array()?.iter().map(Value::as_i64).collect::<Option<Vec<_>>>()?),
+        ParamKind::Grid { .. } => FieldValue::Grid(value.as_array()?.iter().map(grid_cell).collect::<Option<Vec<_>>>()?),
         ParamKind::Point { .. } => {
             let point = value.as_array()?;
             FieldValue::Point([point.first()?.as_f64()?, point.get(1)?.as_f64()?])
@@ -1001,6 +1020,18 @@ pub(crate) fn title_of(label: &str) -> Label {
     Label::from(crate::i18n::t(label).trim_end_matches('…').to_string())
 }
 
+/// Feather's texts, not the ones made from its parameter keys (#27217).
+fn name_feather_row(command: &str, p: &mut Param) {
+    if command != "select.modify.feather" {
+        return;
+    }
+    match p.key.as_str() {
+        "radius" => p.label = Label::from(tl!("Feather Radius")),
+        "applyAtCanvasBounds" => p.label = Label::from(tl!("Apply effect at canvas bounds")),
+        _ => {}
+    }
+}
+
 /// The title of `command`'s dialog: [`title_of`] its label, or the dialog's own name where the reference application
 /// gives it one (Arbitrary opens "Rotate Canvas", #14462).
 fn dialog_title(command: &str, label: &str) -> Label {
@@ -1009,6 +1040,9 @@ fn dialog_title(command: &str, label: &str) -> Label {
     }
     if command == "layer.new.artboardFromLayers" {
         return Label::from(tl!("New Artboard from Layers"));
+    }
+    if command == "select.modify.feather" {
+        return Label::from(tl!("Feather Selection"));
     }
     if command == super::rotate_canvas_ui::COMMAND { super::rotate_canvas_ui::title() } else { title_of(label) }
 }
@@ -1047,7 +1081,10 @@ fn builder(
             }
             listed.1.clone()
         };
-        let params = if key == "edit.colorSettings" { color_settings_greying(&params, fields) } else { params };
+        let mut params = if key == "edit.colorSettings" { color_settings_greying(&params, fields) } else { params };
+        if key == MATCH_COLOR {
+            rows::refresh_source_layer(&mut params, fields);
+        }
         // A smart-filter edit stores seed 0 as it is and re-renders the fixed seed-0 clouds, so its preview stays.
         let previewing = preview && (smart_edit || !draws_new_clouds(&key, || command_params(&key, fields)));
         let mut dialog = ParamDialog::command(key.clone(), title.clone(), params)
@@ -1496,6 +1533,7 @@ pub(crate) fn command_params(command: &str, fields: &DialogFields) -> Value {
         // The greyed checkbox is display-only: keep its remembered value but never flatten this document.
         map.insert("flatten".into(), json!(false));
     }
+    apply_whole_expand_radius(command, fields, &mut map);
     apply_match_color_selection_params(command, fields, &mut map);
     if let Some(spec) = photocraft_engine::commands::find(command) {
         for key in document_keys(spec.params) {
@@ -1504,6 +1542,7 @@ pub(crate) fn command_params(command: &str, fields: &DialogFields) -> Value {
             }
         }
     }
+    apply_shown_feather_radius(command, fields, &mut map);
     // An empty name in these settings editors keeps the command's generated name.
     if matches!(command, "layer.frame.convert" | "image.duplicate") && map.get("name").and_then(Value::as_str) == Some("") {
         map.remove("name");
@@ -1692,12 +1731,36 @@ pub(super) fn set_match_color_selection_checkbox(fields: &mut DialogFields, key:
     fields.set(format!("__{key}Edited"), true);
 }
 
+/// A radius remembered from before Expand's slider moved in whole pixels goes out as the field shows it (#26983).
+fn apply_whole_expand_radius(command: &str, fields: &DialogFields, params: &mut Map<String, Value>) {
+    if command == "select.modify.expand"
+        && let Some(radius) = fields.number("radius")
+    {
+        params.insert("radius".into(), json!(radius.round_ties_even()));
+    }
+}
+
 fn apply_match_color_selection_params(command: &str, fields: &DialogFields, params: &mut Map<String, Value>) {
     if command == MATCH_COLOR && fields.contains(MATCH_COLOR_SELECTIONS) {
         for key in MATCH_COLOR_SELECTION_FLAGS {
             let (enabled, checked) = match_color_selection_checkbox(fields, key);
             params.insert(key.into(), json!(enabled && checked));
         }
+    }
+}
+
+/// Feather keeps typed tenths of a pixel; its arrow keys still move whole pixels (#27210).
+fn feather_radius_row(command: &str, p: Param) -> Param {
+    if command == "select.modify.feather" && p.key == "radius" { p.typed_decimals(FEATHER_RADIUS_DECIMALS) } else { p }
+}
+
+/// The slider and remembered values hold more digits than Feather's field shows: OK sends the shown ones (#27210).
+fn apply_shown_feather_radius(command: &str, fields: &DialogFields, params: &mut Map<String, Value>) {
+    if command == "select.modify.feather"
+        && let Some(radius) = fields.number("radius")
+        && let Ok(shown) = format!("{radius:.FEATHER_RADIUS_DECIMALS$}").parse::<f64>()
+    {
+        params.insert("radius".into(), json!(shown));
     }
 }
 
@@ -1970,7 +2033,9 @@ pub(crate) fn run_command(app: &mut PhotocraftApp, ctx: &egui::Context, command:
     let dialog = result.id;
     if crate::actions::record_again::owns_dialog(app, dialog) {
         let key = &result.key;
-        let params = with_exr_parts_source(app, key, command_params(key, &result.fields));
+        let mut params = command_params(key, &result.fields);
+        crate::menus::drop_unchanged_frame_size(key, &crate::dialogs::params::captured(app, key), &mut params);
+        let params = with_exr_parts_source(app, key, params);
         return crate::actions::record_again::confirm(app, dialog, key, crate::actions::playback_params(app, key, &result.fields, params));
     }
     // PLAN: `token_of`, `abandoned`, `resume`, `run_step_dialog` and `authorize_panel_preview` are assumed re-exported at `crate::actions` (panels-w32).
@@ -1981,9 +2046,11 @@ pub(crate) fn run_command(app: &mut PhotocraftApp, ctx: &egui::Context, command:
         result.fields.set(MATCH_COLOR_SELECTIONS, FieldValue::Json(selections));
         result.fields.set(MATCH_COLOR_TARGET_SELECTED, target_selected);
     }
-    let params = without_unchanged_frame_size(app, command, with_exr_parts_source(app, command, command_params(command, &result.fields)));
-    let params = crate::actions::playback_params(app, command, &result.fields, params);
+    let mut params = without_unchanged_frame_size(app, command, command_params(command, &result.fields));
     let captured = crate::dialogs::params::captured(app, command);
+    crate::menus::drop_unchanged_frame_size(command, &captured, &mut params);
+    let params = with_exr_parts_source(app, command, params);
+    let params = crate::actions::playback_params(app, command, &result.fields, params);
     if let Err(error) = crate::actions::authorize_panel_preview(app, dialog, command, &params) {
         app.filter_preview = None;
         abandon(app, token);
@@ -2679,6 +2746,9 @@ mod define_brush_name_length_tests;
 #[path = "fade_layout_tests.rs"]
 mod fade_layout_tests;
 #[cfg(test)]
+#[path = "feather_selection_labels_tests.rs"]
+mod feather_selection_labels_tests;
+#[cfg(test)]
 mod global_light_angle_range_tests;
 #[cfg(test)]
 mod hdr_toning_methods_tests;
@@ -2816,6 +2886,9 @@ mod assign_profile_cancel_memory_tests;
 #[cfg(test)]
 #[path = "assign_profile_32bit_tests.rs"]
 mod assign_profile_32bit_tests;
+#[cfg(test)]
+#[path = "expand_selection_slider_tests.rs"]
+mod expand_selection_slider_tests;
 
 #[cfg(test)]
 #[path = "../define_custom_shape_thumbnail_tests.rs"]
@@ -2824,6 +2897,10 @@ mod define_custom_shape_thumbnail_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../define_custom_shape_dialog_tests.rs"]
 mod define_custom_shape_dialog_tests;
+
+#[cfg(test)]
+#[path = "../define_custom_shape_path_tests.rs"]
+mod define_custom_shape_path_tests;
 
 #[cfg(test)]
 #[path = "../define_brush_empty_area_before_name_tests.rs"]
@@ -2835,6 +2912,9 @@ mod warp_text_styles_tests;
 #[cfg(test)]
 #[path = "color_settings_preview_tests.rs"]
 mod color_settings_preview_tests;
+#[cfg(test)]
+#[path = "feather_selection_decimals_tests.rs"]
+mod feather_selection_decimals_tests;
 
 #[cfg(test)]
 #[path = "match_color_use_selection_state_tests.rs"]
