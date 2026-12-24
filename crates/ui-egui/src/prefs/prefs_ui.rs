@@ -170,10 +170,16 @@ mod search_escape_tests;
 #[cfg(test)]
 mod search_field_place_tests;
 #[cfg(test)]
+mod search_results_tests;
+#[cfg(test)]
 mod search_suggestion_keys_tests;
 
 #[cfg(test)]
 mod large_tabs_preview_tests;
 
+#[cfg(test)]
+mod units_rulers_column_units_tests;
+#[cfg(test)]
+mod units_rulers_layout_tests;
 #[cfg(test)]
 mod units_rulers_ranges_ui_tests;
