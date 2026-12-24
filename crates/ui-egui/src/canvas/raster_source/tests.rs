@@ -295,6 +295,50 @@ fn read_reduces_from_the_region_origin() {
     assert_eq!(read(&source, PixelRect::new(2, 0, 6, 1), 1).pixels, vec![red, blue, Color32::TRANSPARENT, Color32::TRANSPARENT]);
 }
 
+/// #9831: with View › Pixel Art Preview on, a reduced texture (a document past the texture side) holds one of the
+/// document's pixels per texel, so black and white stripes stay black and white instead of averaging to grey.
+#[test]
+fn pixel_art_preview_reads_one_document_pixel_per_texel() {
+    let mut app = app_with(8, 2, "#ffffff");
+    for x in [0, 2, 4, 6] {
+        app.run("select.rect", json!({"x": x, "y": 0, "width": 1, "height": 2})).unwrap();
+        app.run("edit.fill", json!({"color": "#000000"})).unwrap();
+    }
+    app.run("select.deselect", json!({})).unwrap();
+    let ctx = app.ctx().clone();
+    let pure = |c: &Color32| c.r() == c.g() && c.g() == c.b() && (c.r() == 0 || c.r() == 255);
+    let averaged = read(&CompositePrep::new(&mut app, &ctx, 0, None, None).unwrap().source(&app), PixelRect::new(0, 0, 8, 2), 2).pixels;
+    assert!(averaged.iter().all(|c| !pure(c)), "the default view averages the stripes: {averaged:?}");
+    crate::menus::invoke(&mut app, &ctx, "view.pixelArtPreview", json!({"on": true})).unwrap();
+    let source = CompositePrep::new(&mut app, &ctx, 0, None, None).unwrap().source(&app);
+    // Cells from the region's origin: column 0 of each cell is black, from column 1 it is white.
+    assert_eq!(read(&source, PixelRect::new(0, 0, 8, 2), 2).pixels, vec![Color32::BLACK; 4]);
+    assert_eq!(read(&source, PixelRect::new(1, 0, 7, 2), 2).pixels, vec![Color32::WHITE; 3]);
+}
+
+/// #9831: switching View › Pixel Art Preview changes what a reduced read returns, so the composite source takes another
+/// revision and cannot tell the damage since the one before: a display re-reads every texel it holds (a detail kept for
+/// the next pan included) instead of keeping ones read the other way. Switching back does the same.
+#[test]
+fn pixel_art_preview_gives_the_composite_another_revision() {
+    let mut app = app_with(8, 2, "#ffffff");
+    let ctx = app.ctx().clone();
+    let revision = |app: &mut PhotocraftApp| CompositePrep::new(app, &ctx, 0, None, None).unwrap().source(app).revision();
+    let averaged = revision(&mut app);
+    assert_eq!(revision(&mut app), averaged, "an unchanged view keeps its revision");
+    crate::menus::invoke(&mut app, &ctx, "view.pixelArtPreview", json!({"on": true})).unwrap();
+    let prep = CompositePrep::new(&mut app, &ctx, 0, None, None).unwrap();
+    let source = prep.source(&app);
+    assert_ne!(source.revision(), averaged, "sampled texels are not the averaged ones");
+    assert_eq!(source.damage(averaged), None, "every texel read averaged is read again");
+    let sampled = source.revision();
+    crate::menus::invoke(&mut app, &ctx, "view.pixelArtPreview", json!({"on": false})).unwrap();
+    let prep = CompositePrep::new(&mut app, &ctx, 0, None, None).unwrap();
+    let source = prep.source(&app);
+    assert_ne!(source.revision(), sampled, "switching back leaves the sampled texels too");
+    assert_eq!(source.damage(sampled), None, "every texel read sampled is read again");
+}
+
 #[test]
 fn a_channel_view_draws_its_own_picture() {
     let mut app = app_with(8, 4, "#ffffff");
@@ -444,6 +488,81 @@ fn channel_views_live_stroke_then_escape(tool: crate::state::Tool, kept: bool) {
         } else {
             assert_eq!(shown(&mut app), view(&app, &original), "{target}: a dropped stroke shows the channel as it was");
         }
+    }
+}
+
+/// A Move drag of a layer as large as an 8 MP document, a Threshold layer on top or none: is the part in view drawn
+/// reduced, with the layer where it was dragged, and the document itself again after the release?
+#[test]
+fn a_costly_drag_shows_the_view_reduced_until_the_release() {
+    use crate::canvas::testing;
+    let m = egui::Modifiers::NONE;
+    for (threshold, zoom) in [(false, None), (false, Some(1.0)), (true, None)] {
+        let case = format!("threshold {threshold}, zoom {zoom:?}");
+        let mut app = app_with(4000, 2000, "white");
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.run("select.rect", json!({"x": 1800, "y": 0, "width": 2200, "height": 2000})).unwrap();
+        app.run("edit.fill", json!({"color": [1.0, 0.0, 0.0, 1.0]})).unwrap();
+        app.run("select.deselect", json!({})).unwrap();
+        if threshold {
+            let layer = app.session.active().unwrap().active_layer.unwrap();
+            app.run("layer.newAdjustmentLayer.threshold", json!({})).unwrap();
+            app.run("layer.select", json!({"layer": layer.0})).unwrap();
+        }
+        app.ui.tool = crate::state::Tool::Move;
+        app.ui.extras.snap = false;
+        app.ui.view.show.smart_guides = false;
+        testing::open_fitted(&mut app);
+        testing::shown(&mut app);
+        if let Some(zoom) = zoom {
+            app.ui.views[0].zoom = zoom;
+            testing::shown(&mut app);
+        }
+        let ctx = app.ctx().clone();
+        // The composite's size, and whether it is white at two document points in view, 100 pixels apart.
+        let look = |app: &mut PhotocraftApp| {
+            let shown = testing::view(app).map(|view| (app.ui.views[0].zoom, crate::canvas::textures::visible_doc_rect(&view)));
+            let source = CompositePrep::in_view(app, &ctx, 0, None, None, shown).unwrap().source(app);
+            let (size, b) = (source.size(), source.bounds());
+            let at = |x: i32| {
+                let x = i64::from(x - b.x0) * i64::from(size.width) / i64::from(b.width());
+                let y = i64::from(1000 - b.y0) * i64::from(size.height) / i64::from(b.height());
+                read(&source, PixelRect::new(x as i32, y as i32, x as i32 + 1, y as i32 + 1), 1).pixels[0] == Color32::WHITE
+            };
+            (size, [at(1950), at(2050)])
+        };
+        let document = PixelSize::new(4000, 2000);
+        assert_eq!(look(&mut app), (document, [false, false]), "{case}: before the drag");
+        testing::press(&mut app, [2000.0, 1000.0], m);
+        assert_eq!(look(&mut app).0, document, "{case}: a press changes nothing");
+        // The layer's left edge goes from 1800 to 2000.
+        testing::move_to(&mut app, [2100.0, 1000.0], m);
+        testing::move_to(&mut app, [2200.0, 1000.0], m);
+        let (size, white) = look(&mut app);
+        assert_eq!(white, [true, false], "{case}: the layer is where it was dragged");
+        if threshold {
+            assert_eq!(size, document, "{case}: Threshold needs the document's own pixels");
+        } else {
+            assert!(size.width < 1500 && size.height < 1500, "{case}: about the size of the window, not {size:?}");
+            let mut revision = |zoom| {
+                let shown = Some((zoom, DRect::new(0, 0, 4000, 2000)));
+                CompositePrep::in_view(&mut app, &ctx, 0, None, None, shown).unwrap().source(&app).revision()
+            };
+            assert_ne!(revision(0.5), revision(0.25), "{case}: the same area at another size");
+            let part_size = |app: &mut PhotocraftApp| {
+                let shown = Some((0.5, DRect::new(0, 0, 4000, 2000)));
+                CompositePrep::in_view(app, &ctx, 0, None, None, shown).unwrap().source(app).size()
+            };
+            assert_eq!(part_size(&mut app), PixelSize::new(2000, 1000), "{case}: square pixels at 50 %");
+            // A pixel twice as wide is one device pixel wide at 50 %: nothing to average away.
+            app.ui.view.pixel_aspect = "anamorphic2To1".into();
+            app.ui.view.pixel_aspect_correction = true;
+            assert!(app.ui.view.display_aspect() >= 2.0, "{case}: the ratio is on");
+            assert_eq!(part_size(&mut app), PixelSize::new(4000, 2000), "{case}: wide pixels at 50 %");
+            app.ui.view.pixel_aspect_correction = false;
+        }
+        testing::release(&mut app, [2200.0, 1000.0], m);
+        assert_eq!(look(&mut app), (document, [true, false]), "{case}: after the release");
     }
 }
 

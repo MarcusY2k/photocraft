@@ -240,7 +240,11 @@ fn mixer_overlapping_dabs_resample_the_evolving_composite() {
     live.push(&[StrokePoint::new(54.0, 48.0, 1.0), StrokePoint::new(50.0, 48.0, 1.0)]).unwrap();
     let id = s.active().unwrap().active_layer.unwrap();
     let pixel = live.doc.layer(id).unwrap().surface().unwrap().rgba(50, 48);
-    assert!(pixel[2] > 0.5, "deposited blue feeds back into later pickups: {pixel:?}");
+    // A pickup that saw only the red under the stroke would lay down the load's own share of the colour and no more:
+    // (1 - Mix x Wet)^3 against Mix x Wet at Wet 100 / Mix 50, 20 % blue (#11942). Blue deposited by the earlier dabs
+    // and picked up again raises it.
+    let load_share = 0.5f32.powi(3) / (0.5f32.powi(3) + 0.5);
+    assert!(pixel[2] > load_share + 0.02, "deposited blue feeds back into later pickups: {pixel:?}");
 }
 
 /// The shared live commit keeps shown pixels and one Undo step, refusing stale document snapshots.
@@ -273,6 +277,8 @@ fn mixer_prepared_commit_uses_displayed_pixels_and_rejects_stale_documents() {
 fn mixer_load_commands_preserve_floating_selection_and_history() {
     let mut s = fixture(PixelFormat::RGBA8);
     s.execute("select.all", json!({})).unwrap();
+    // Only a layer with pixels floats (#27188).
+    s.execute("edit.fill", json!({"color":"#0000ff"})).unwrap();
     s.execute("select.float", json!({"dx":8,"dy":0,"copy":true})).unwrap();
     let doc = s.active().unwrap().doc.clone();
     let steps = s.active().unwrap().history.past_len();

@@ -1,5 +1,6 @@
+use super::manage::{color_value, indicates_param, opacity_param};
 use super::planes::{channel_format, next_alpha_name, plane_surface, read_plane};
-use super::refs::{ChanRef, ResolvedSource, bad, doc_index, parse_ref, resolve_source};
+use super::refs::{ChanRef, ResolvedSource, bad, doc_index, parse_ref, resolve_source, source_layer};
 use super::view::{ChannelTarget, QuickMaskOptions};
 use super::{
     AlphaChannel, ColorIndicates, ColorMode, Document, EngineError, PixelFormat, Rect, Result, SelectionMode, Session, Surface, Value, json, operation, sel,
@@ -22,6 +23,9 @@ pub(super) fn save_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let channel = p.get("channel").cloned().unwrap_or(Value::Null);
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let indicates = indicates_param(p.get("indicates"));
+    let color = color_value(cmd, p, "color")?;
+    let opacity = opacity_param(p);
     let prev = s.active_index();
     s.set_active(di);
     let r = s.edit("Save Selection", |doc, _| {
@@ -37,7 +41,24 @@ pub(super) fn save_selection(s: &mut Session, p: &Value) -> Result<Value> {
         match (existing, op.as_str()) {
             (None, _) | (_, "new") => {
                 let name = name.clone().unwrap_or_else(|| next_alpha_name(doc, "Alpha"));
-                doc.channels.push(AlphaChannel::new(name, plane_surface(&selection, area, fmt)));
+                let mut ch = AlphaChannel::new(name, Surface::new(fmt));
+                if let Some(v) = indicates {
+                    ch.indicates = v;
+                }
+                if let Some(c) = color {
+                    ch.color = c;
+                }
+                if let Some(o) = opacity {
+                    ch.opacity = o;
+                }
+                // A Selected Areas channel is black where selected (#17641).
+                ch.surface = if ch.indicates == ColorIndicates::SelectedAreas {
+                    let vals: Vec<f32> = selection.iter().map(|v| ch.selection_strength(*v)).collect();
+                    plane_surface(&vals, area, fmt)
+                } else {
+                    plane_surface(&selection, area, fmt)
+                };
+                doc.channels.push(ch);
                 Ok(doc.channels.len() - 1)
             }
             (Some(i), op) => {
@@ -158,6 +179,10 @@ pub(super) fn load_channel(s: &mut Session, p: &Value, report_weak: bool) -> Res
     if p.get("channel").is_none() {
         return Err(bad(cmd, "missing `channel`"));
     }
+    // Loading "the target" has no single channel to load while every ink is targeted (#19850).
+    if p.get("channel").and_then(Value::as_str) == Some("targeted") || p.get("channel") == Some(&json!({"targeted": true})) {
+        s.documents()[doc_index(s, p, "document")?].channel_view.refuse_all_inks(cmd)?;
+    }
     // `"targeted"`: the Channels panel's target, as a Photoshop action's "load the target
     // channel" step records it.
     let mut targeted = p.clone();
@@ -176,6 +201,12 @@ pub(super) fn load_channel(s: &mut Session, p: &Value, report_weak: bool) -> Res
     // loads its luminosity in the working gray; other channels (colour channels, alphas, masks)
     // load their values, as ⌘-clicking them does.
     let luminosity = composite_luminosity(s, p, cmd)?;
+    // Before the source's size check: a group has nothing to load, whatever its document's canvas.
+    if let Some(group) = group_transparency(s, p, cmd)? {
+        let selected = s.active().is_some_and(|st| st.doc.selection.is_some());
+        let reason = format!("\"{group}\" is a group: it has no pixels of its own to load as a selection");
+        return Ok(json!({ "selected": selected, "loaded": false, "reason": reason }));
+    }
     let src = resolve_source(s, p, cmd, true)?;
     // A Selected Areas alpha stores the gray it shows, black where selected (#17641). The
     // conversion is its own inverse, so it commutes with `invert`.
@@ -257,10 +288,32 @@ pub(super) fn load_channel(s: &mut Session, p: &Value, report_weak: bool) -> Res
     )
 }
 
+/// The group's name when `p` loads a group's transparency. A group has no pixels of its own (#17050), so that loads
+/// nothing: the selection and the history stay as they were and the result says why (`"loaded": false`), as Ctrl+click
+/// on its folder icon in the Layers panel does nothing (#16785). It isn't an error, so an Action step that loads it
+/// plays on. The source layer is resolved as [`resolve_source`] resolves it: `layer` by id, name or `{"background": true}`,
+/// else the active layer; the merged transparency (`"layer": "merged"`) isn't a group's. Artboards, which weren't
+/// measured, load as before.
+fn group_transparency(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
+    let st = &s.documents()[doc_index(s, p, "document")?];
+    let transparency = matches!(p.get("channel").and_then(|v| parse_ref(v, &st.doc)), Some(ChanRef::Transparency));
+    if !transparency || p.get("layer").is_some_and(|v| v == "merged") {
+        return Ok(None);
+    }
+    let layer = source_layer(&st.doc, p, cmd)?.or(st.active_layer).and_then(|id| st.doc.layer(id));
+    Ok(layer.filter(|l| l.is_group() && l.artboard().is_none()).map(|l| l.name.clone()))
+}
+
+/// Whether `select.loadSelection` with `p` changes nothing because its source is the transparency of a group that isn't
+/// an artboard, so that a floating selection needn't drop for it. A source that doesn't resolve is the command's own error to report.
+pub(crate) fn loads_nothing(s: &Session, p: &Value) -> bool {
+    matches!(group_transparency(s, p, "select.loadSelection"), Ok(Some(_)))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Quick Mask
 
-pub const BITMAP_QUICK_MASK_REFUSAL: &str = "Could not complete the command because there are no channels available.";
+pub const BITMAP_QUICK_MASK_REFUSAL: &str = "Quick Mask requires channels, and Bitmap documents have none.";
 
 /// Refuse entry before a floating selection drops. The command stays enabled so it can show the alert.
 pub(crate) fn admit_quick_mask(s: &Session, id: &str, p: &Value) -> Result<()> {
@@ -344,27 +397,41 @@ pub(super) fn quick_mask(s: &mut Session, p: &Value) -> Result<Value> {
             doc.selection = None;
             Ok(())
         })?;
-        let mut changed = false;
+        let mut multichannel = false;
         if let Some(st) = s.active_mut() {
-            let multichannel = st.doc.mode == ColorMode::Multichannel;
+            multichannel = st.doc.mode == ColorMode::Multichannel;
             let v = &mut st.channel_view;
             let ink = multichannel && matches!(v.target, ChannelTarget::Alpha(_));
             v.before_quick_mask = ink.then_some(v.target);
-            changed = ink;
+            v.all_inks_before_quick_mask = ink && v.all_inks;
+            v.all_inks = false;
             v.target = ChannelTarget::Composite;
             v.quick_mask_hidden = false;
         }
-        // Undoing the step targets the layer mask again; redoing it targets the Quick Mask, as
-        // entering does (#19872). Neither adds a history state.
-        if changed || mask {
-            super::keep_view_for_undo_and_redo(s, before);
+        // Kept for every Multichannel entry, even from the composite: an ink targeted between
+        // undo and redo is saved by the redo, so painting goes to the Quick Mask. Undoing the step
+        // targets the layer mask again; redoing it targets the Quick Mask, as entering does
+        // (#19872). Neither adds a history state.
+        if multichannel || mask {
+            super::keep_view_for_undo_and_redo(s, before, super::RedoView::EnterQuickMask);
         }
     } else {
         // A channel that selects nothing, after entering with a selection, leaves "no pixels
         // selected"; the reply says so for the UI's warning (#17492).
         let before = super::view_before_step(s);
         // Taken before the edit: `fix_view` drops it once Quick Mask is off.
-        let ink = s.active_mut().and_then(|st| st.channel_view.before_quick_mask.take());
+        let (ink, every_ink) = s
+            .active_mut()
+            .map_or((None, false), |st| (st.channel_view.before_quick_mask.take(), std::mem::take(&mut st.channel_view.all_inks_before_quick_mask)));
+        // A Multichannel document's only channel shows again, also when its eye was turned off in
+        // Quick Mask (#28415). Set before the edit: with nothing left to show, `fix_view` would
+        // bring the hidden colour channels back. Undo and redo keep the eye as they find it (not
+        // measured).
+        let only_channel_hidden =
+            s.active().is_some_and(|st| st.doc.mode == ColorMode::Multichannel && st.doc.channels.len() == 1 && !st.channel_view.alpha_shown(0));
+        if only_channel_hidden && let Some(st) = s.active_mut() {
+            st.channel_view.set_alpha_visible(0, true);
+        }
         let no_pixels = match s.edit("Exit Quick Mask", |doc, _| {
             let Some(q) = doc.quick_mask.take() else { return Ok(false) };
             doc.selection = selection_from(doc, &q);
@@ -374,24 +441,34 @@ pub(super) fn quick_mask(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => {
                 if let Some(st) = s.active_mut() {
                     st.channel_view.before_quick_mask = ink;
+                    st.channel_view.all_inks_before_quick_mask = every_ink;
+                    if only_channel_hidden {
+                        st.channel_view.set_alpha_visible(0, false);
+                    }
                 }
                 return Err(e);
             }
         };
         // A mode change out of Multichannel drops the inks; the stale index would name an
         // unrelated alpha channel (#20747).
-        // The exit consumed the saved ink, so its view is kept for undo even when the ink is gone.
-        if let Some(ink) = ink
-            && let Some(st) = s.active_mut()
-        {
-            if st.channel_view.target == ChannelTarget::Composite
-                && st.doc.mode == ColorMode::Multichannel
+        let mut multichannel = false;
+        if let Some(st) = s.active_mut() {
+            multichannel = st.doc.mode == ColorMode::Multichannel;
+            if let Some(ink) = ink
+                && st.channel_view.target == ChannelTarget::Composite
+                && multichannel
                 && matches!(ink, ChannelTarget::Alpha(i) if i < st.doc.channels.len())
             {
                 st.channel_view.target = ink;
+                st.channel_view.all_inks = every_ink;
                 super::fix_view(st);
             }
-            super::keep_view_for_undo_and_redo(s, before);
+        }
+        // Kept for every Multichannel exit, even with no saved ink: a redone entry can save an
+        // ink targeted between undo and redo, which the redone exit targets again. An exit that
+        // consumed a saved ink keeps its view for undo even when the ink is gone.
+        if multichannel || ink.is_some() {
+            super::keep_view_for_undo_and_redo(s, before, super::RedoView::ExitQuickMask);
         }
         if no_pixels {
             return Ok(json!({ "quickMask": false, "noPixels": true }));
