@@ -534,7 +534,8 @@ fn every_displayed_shortcut_dispatches_from_where_focus_usually_is_for(place: Pl
         // A press the focused component holds (the Layers rows' stacking and visibility keys)
         // is the component's and reaches no app command.
         let held = focus_holds(&h.ctx, chord);
-        // Read before each press: an earlier one may have hidden the layer, which greys its edits.
+        // Read before each press: an earlier one may have changed an entry's state, as Hide Layers does for Merge
+        // Down (#27146), or hidden the layer, which greys its edits.
         let enabled = menu_enabled(h.state(), &id);
         press(&mut h, &sc);
         let log = take_log(&h.ctx);
@@ -1435,6 +1436,10 @@ fn legacy_channel_keys_follow_cmyk_lab_and_grayscale() {
         let pressed: Vec<&str> = keys.iter().map(|(key, _)| *key).collect();
         let fired = legacy_channel_fired(true, mode, json!({}), &pressed);
         for ((key, want), log) in keys.iter().zip(&fired) {
+            // A Mac keeps ⌘` for itself (`legacy_channel_keys_mac_tests`).
+            if cfg!(target_os = "macos") && *key == "Cmd+`" {
+                continue;
+            }
             assert_eq!(log, &[want.to_string()], "{mode} {key} with the box on");
         }
     }
