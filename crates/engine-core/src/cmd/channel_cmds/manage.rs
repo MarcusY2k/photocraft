@@ -1,3 +1,4 @@
+use super::limit::admit_channel;
 use super::planes::{channel_format, color_count, edit_mode, next_alpha_name, plane_surface, read_plane};
 use super::refs::{ChanRef, alpha_index, bad, doc_index, gray_plane, parse_ref};
 use super::selection::{uniform, unselected_surface};
@@ -161,6 +162,7 @@ pub(super) fn duplicate_channel(s: &mut Session, p: &Value) -> Result<Value> {
             let prev = s.active_index();
             s.set_active(di);
             let r = s.edit("Duplicate Channel", |doc, _| {
+                admit_channel(doc)?;
                 let fmt = channel_format(doc);
                 if ch.surface.format() != fmt {
                     ch.surface = ch.surface.convert(fmt);
@@ -225,16 +227,16 @@ pub(super) fn delete_channel(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // `edit` validates the view against the shorter channel list before we can remap it.
     // Keep the original indices and eyes so a surviving final channel is not discarded.
-    let view = s.active().ok_or(EngineError::NoDocument)?.channel_view.clone();
+    let mut view = s.active().ok_or(EngineError::NoDocument)?.channel_view.clone();
     let before = view_before_step(s);
     s.edit("Delete Channel", |doc, _| {
         doc.channels.remove(i);
         Ok(())
     })?;
     if let Some(st) = s.active_mut() {
+        view.remove_alpha(i, &st.doc);
         st.channel_view = view;
         let doc = st.doc.clone();
-        st.channel_view.remove_alpha(i);
         st.channel_view.show_lone_ink(&doc, false);
         fix_view_now(st);
     }
@@ -288,6 +290,9 @@ pub(super) fn set_visible(s: &mut Session, p: &Value) -> Result<Value> {
     let r = p.get("channel").and_then(|v| parse_ref(v, doc)).ok_or_else(|| bad(cmd, "missing or unknown `channel`"))?;
     let colors = color_count(doc);
     let n = doc.channels.len();
+    // A Multichannel document always shows its only channel; in Quick Mask the mask is there to show
+    // instead, so the eye can go off (#28414).
+    let only_channel = doc.mode == ColorMode::Multichannel && n == 1 && doc.quick_mask.is_none();
     let st = s.active_mut().ok_or(EngineError::NoDocument)?;
     let v = &mut st.channel_view;
     let visible = |cur: bool| p.get("visible").and_then(Value::as_bool).unwrap_or(!cur);
@@ -302,7 +307,7 @@ pub(super) fn set_visible(s: &mut Session, p: &Value) -> Result<Value> {
             v.set_color_visible(k, on);
         }
         ChanRef::Alpha(i) if i < n => {
-            let on = visible(v.alpha_shown(i));
+            let on = only_channel || visible(v.alpha_shown(i));
             v.set_alpha_visible_by_user(i, on);
         }
         ChanRef::QuickMask => v.quick_mask_hidden = !visible(!v.quick_mask_hidden),
