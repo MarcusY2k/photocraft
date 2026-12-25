@@ -88,13 +88,15 @@ fn an_out_of_range_length_alerts_once_and_keeps_a_value_in_range() {
         let per_inch = unit.per_inch(72.0).expect("a physical unit");
         let typed_inches = typed.parse::<f64>().unwrap() / per_inch;
         if typed_inches < *INCHES.start() {
+            // A shorter entry brings back the length from before the edit (#27137), not the closest end.
             assert_eq!(length, before, "{field} {typed} {unit:?}: the length from before the edit comes back");
         } else {
             // The closest end, in the field's unit; the kept value may be rounded to the field's decimals, so it may
             // sit up to half a step from the end.
             let closest = *INCHES.end() * per_inch;
             let step = 10f64.powi(-((*unit.decimals().end()).max(2) as i32));
-            assert!((length.value - closest).abs() <= step / 2.0, "{field} {typed} {unit:?}: kept {} {unit:?}, the closest end is {closest}", length.value);
+            let near = |end: f64| (length.value - end).abs() <= step / 2.0;
+            assert!(near(closest), "{field} {typed} {unit:?}: kept {} {unit:?}, the closest end is {closest}", length.value);
         }
         let open = crate::dialogs::alerts::alerts(h.state());
         assert_eq!(open.len(), 1, "{field} {typed} {unit:?}: one alert for one typed commit");
