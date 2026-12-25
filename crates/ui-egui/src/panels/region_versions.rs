@@ -61,7 +61,7 @@ pub(crate) fn show_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui, id: &str) {
 }
 
 /// Whether `ui` is in a pass that shows the panel as it stands, not one that only measures it.
-fn real_pass(ui: &egui::Ui) -> bool {
+pub(crate) fn real_pass(ui: &egui::Ui) -> bool {
     !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
 }
 
@@ -152,13 +152,14 @@ pub(crate) fn status_bar(app: &PhotocraftApp) -> u64 {
 /// A shortcut changed in the keymap reaches the buttons' tooltips through the framework, which tracks the keymap a
 /// view reads. The footer's "Add or generate images" flyout greys its entry exactly while File > Place Embedded... is
 /// greyed, which the active document and the file service decide (#16880): a document closed or a service released
-/// runs no command, so those two inputs are in the version and not only in the footer's own read.
+/// runs no command, so those two inputs are in the version and not only in the footer's own read. So are the Show flags,
+/// which the open Customize Toolbar dialog changes without a write to the preferences (#28257).
 pub(crate) fn toolbar_footer(app: &PhotocraftApp) -> u64 {
     let quick_mask = super::toolbar::QuickMaskState::of(app);
     let place = (app.session.active().is_some(), app.services.files.is_some(), crate::menus::is_enabled(app, super::toolbar::PLACE_IMAGE));
     // The chips show `chip_colors`, which also follows the document mode and the channel targeted, none of which runs a command.
     let chips = super::toolbar::chip_colors(app).map(|c| c.map(f32::to_bits));
-    chrome(app, (colours(app), chips, quick_mask, app.ui.view.screen_mode, place))
+    chrome(app, (colours(app), chips, quick_mask, app.ui.view.screen_mode, place, super::toolbar::shown(app)))
 }
 
 /// The version of the toolbar's group view, which the dock keys the toolbar's column by: the rail's slots (in the
@@ -270,6 +271,9 @@ pub(crate) fn panel(app: &PhotocraftApp, id: &str) -> u64 {
                 // An open transform box has its own hint, which follows its drag (#25382), and the tool's hint returns
                 // on cancel, even if the pointer and document revision have not changed (#25469).
                 super::info::open_transform_hint(app),
+                // The Perspective Crop quad is drawn, reshaped and dropped without a command (#27203).
+                crate::perspective_crop_ui::info_hint(app),
+                crate::perspective_crop_ui::info_values(app).map(|values| (values.angle.to_bits(), values.size.map(|size| size.map(f64::to_bits)))),
             );
             // A drag that carries a colour sampler moves its row without a document edit.
             let samplers: Vec<_> = crate::analysis::canvas::live_samplers(app).iter().flatten().map(|v| v.to_bits()).collect();
@@ -291,6 +295,8 @@ pub(crate) fn panel(app: &PhotocraftApp, id: &str) -> u64 {
                 app.session.active_job().is_some(),
                 // Its Transform fields only read while a transform box is open (#17887).
                 app.ui.transform.is_some(),
+                // A changed box greys the menu's closing rows (#25389).
+                super::properties::masks_flyout::close_held(app),
                 // Over several layers they follow the box, also while it is dragged (#19064).
                 app.ui.transform.as_ref().filter(|t| !t.layers.is_empty()).and_then(|_| crate::transform_tool::bar_key(app)),
                 // The Transform fields show a changed Free Transform box's bounds: a type layer's, greyed (#20037), and
@@ -582,7 +588,7 @@ pub(crate) fn show_canvas(app: &mut PhotocraftApp, ui: &mut egui::Ui, show: fn(&
 
 /// The dock's document group includes the status bar, but its memoized tabs and canvas do not.
 pub(crate) fn canvas_dock(app: &PhotocraftApp) -> u64 {
-    let status = (app.ui.panels.status_bar && !super::status_bar::uses_shell_slot(app)).then(|| status_bar(app));
+    let status = (super::status_bar::shown(app) && !super::status_bar::uses_shell_slot(app)).then(|| status_bar(app));
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (canvas(app), status).hash(&mut hasher);
     hasher.finish()

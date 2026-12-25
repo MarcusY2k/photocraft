@@ -28,6 +28,7 @@ pub(crate) mod background_redraw;
 pub(crate) mod cam_preview;
 pub mod canvas_tool_menu;
 pub mod channel_view;
+pub(crate) mod crop_past_canvas;
 pub(crate) mod cursor_policy;
 mod display;
 pub(crate) mod document_area;
@@ -320,6 +321,10 @@ mod move_readout_ruler_unit_tests;
 #[cfg(test)]
 #[path = "canvas/transformation_values_position_tests.rs"]
 mod transformation_values_position_tests;
+
+#[cfg(test)]
+#[path = "canvas/transform_readout_format_tests.rs"]
+mod transform_readout_format_tests;
 
 #[cfg(test)]
 #[path = "canvas/move_autonest_option_tests.rs"]
