@@ -10,7 +10,7 @@ use egui::{Pos2, Response};
 use photocraft_doc::DocId;
 use photocraft_engine::jobs::JobId;
 
-use super::document_windows::{activate_view, close_view, front_key, view_of, views_of};
+use super::document_windows::{activate_tab, close_view, front_key, view_of, views_of};
 use super::{PhotocraftApp, fmt_zoom, mode_label};
 use crate::file_open::DropTo;
 use crate::state::ViewKey;
@@ -199,7 +199,7 @@ fn show_tab(app: &mut PhotocraftApp, tab: DocTab) {
     match tab {
         DocTab::View(key) => {
             if document_index(app, key.doc).is_some() {
-                activate_view(app, key);
+                activate_tab(app, key);
                 app.jobs.focus = None;
             }
         }
@@ -518,3 +518,7 @@ mod tab_unsaved_mark_spacing_tests;
 #[cfg(test)]
 #[path = "document_tab_tooltip_tests.rs"]
 mod document_tab_tooltip_tests;
+
+#[cfg(test)]
+#[path = "tab_switch_scroll_range_tests.rs"]
+mod tab_switch_scroll_range_tests;
