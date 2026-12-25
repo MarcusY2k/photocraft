@@ -5,7 +5,7 @@
 use photocraft_doc::{Adjustment, ColorMode, LayerContent, SampleType};
 use serde_json::{Value, json};
 
-use super::adjustment_brush_cmds::{ENTRIES, INDEXED_ALERT, NEW_LAYER_LABEL, STROKE_LABEL, enabled_in, starting_adjustment};
+use super::adjustment_brush_cmds::{ENTRIES, INDEXED_ALERT, NEW_LAYER_LABEL, NO_MASK_ERROR, STROKE_LABEL, enabled_in, starting_adjustment};
 use crate::Session;
 
 const CMD: &str = "paint.adjustmentBrush";
@@ -81,6 +81,26 @@ fn a_soft_dab_falls_off_like_the_reference() {
     assert!(row[7] <= 3.0 && row[0] < 128.0 && row[3] > 240.0, "{row:?}");
 }
 
+/// A layer of the chosen kind without a mask takes no stroke, rather than a second adjustment above it (#31669);
+/// another kind still makes its layer.
+#[test]
+fn a_maskless_layer_of_the_kind_gets_no_second_adjustment() {
+    let mut s = doc();
+    s.execute("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+    s.execute("layer.layerMask.delete", json!({})).unwrap();
+    let before = (layer_count(&s), past(&s), active(&s).id, s.tools.foreground, s.tools.background);
+    for subtract in [false, true] {
+        let mut p = dab("invert");
+        p["subtract"] = json!(subtract);
+        let e = s.execute(CMD, p).unwrap_err().to_string();
+        assert!(e.contains(NO_MASK_ERROR), "{e}");
+        assert_eq!((layer_count(&s), past(&s), active(&s).id, s.tools.foreground, s.tools.background), before);
+        assert!(active(&s).mask.is_none());
+    }
+    let r = s.execute(CMD, dab("levels")).unwrap();
+    assert_eq!((r["created"].clone(), layer_count(&s)), (json!(true), before.0 + 1));
+}
+
 #[test]
 fn layer_names_count_per_label() {
     let mut s = doc();
@@ -90,6 +110,28 @@ fn layer_names_count_per_label() {
     s.execute("layer.select", json!({"layer": {"background": true}})).unwrap();
     s.execute(CMD, dab("levels")).unwrap();
     assert_eq!(active(&s).name, "Levels 2");
+}
+
+/// #31672: a stroke or an object never changes the mask of a hidden adjustment layer. Another kind still makes its own layer.
+#[test]
+fn a_hidden_adjustment_layers_mask_is_not_painted() {
+    let mut s = doc();
+    s.execute(CMD, dab("levels")).unwrap();
+    s.execute("layer.setProps", json!({"visible": false})).unwrap();
+    let before = (layer_count(&s), past(&s));
+    for target in [json!({"points": [[200, 200]]}), json!({"point": [200, 200]}), json!({"rect": [100, 100, 300, 300]})] {
+        let mut p = target.clone();
+        p["kind"] = json!("levels");
+        let e = s.execute(CMD, p).unwrap_err().to_string();
+        assert!(e.contains("the target layer is hidden"), "{target}: {e}");
+        assert_eq!((layer_count(&s), past(&s)), before, "{target}");
+        assert_eq!(mask_at(&s, 200, 200), 0.0, "{target}");
+    }
+    assert_eq!(s.execute(CMD, dab("curves")).unwrap()["created"], json!(true));
+
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("layer.setProps", json!({"visible": true})).unwrap();
+    assert_eq!(s.execute(CMD, dab("levels")).unwrap()["created"], json!(false), "shown again, it paints");
 }
 
 #[test]
@@ -174,8 +216,8 @@ fn starting_values_match_the_reference() {
     assert_eq!(adj("invert"), Adjustment::Invert);
     assert_eq!(adj("posterize"), Adjustment::Posterize { levels: 4 });
     assert!(matches!(adj("threshold"), Adjustment::Threshold { level } if close(level * 255.0, 128.0)));
-    let Adjustment::GradientMap { stops, reverse, dither, .. } = adj("gradientMap") else { panic!() };
-    assert_eq!((stops.first().map(|s| s.1), stops.last().map(|s| s.1), reverse, dither), (Some([0.0; 3]), Some([1.0; 3]), false, false));
+    let Adjustment::GradientMap { source: Some(source), reverse, dither, .. } = adj("gradientMap") else { panic!() };
+    assert_eq!((source.stops, source.method.as_str(), reverse, dither), (vec![(0.0, [0.0; 3]), (1.0, [1.0; 3])], "smooth", false, false));
 }
 
 #[test]
@@ -225,6 +267,21 @@ fn subtract_paints_black_and_swaps_the_colours() {
     s.execute(CMD, json!({"kind": "levels", "points": [[700, 450]], "size": 40, "hardness": 1.0})).unwrap();
     assert!(mask_at(&s, 700, 450) >= 250.0, "Add paints white again");
     assert_eq!(s.tools.foreground, [1.0, 1.0, 1.0, 1.0]);
+}
+
+/// `subtract` acts on an existing layer's mask only: a new layer, by a stroke or by an object, is painted white.
+#[test]
+fn subtract_does_not_empty_a_new_layers_mask() {
+    for target in [json!({"points": [[600, 450]], "size": 100, "hardness": 1.0}), json!({"point": [600, 450]})] {
+        let mut s = doc();
+        let mut p = target.clone();
+        p["kind"] = json!("levels");
+        p["subtract"] = json!(true);
+        let r = s.execute(CMD, p).unwrap();
+        assert_eq!(r["created"], json!(true), "{target}");
+        assert!(mask_at(&s, 600, 450) >= 250.0, "{target}");
+        assert_eq!((s.tools.foreground, s.tools.background), ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]), "{target}");
+    }
 }
 
 #[test]

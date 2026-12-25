@@ -13,7 +13,7 @@ use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, bind_tracked};
 use craft::ui::display::Divider;
 use craft::ui::pickers::Select;
-use photocraft_engine::adjustment_brush_cmds::{self as ab, ENTRIES, INDEXED_ALERT};
+use photocraft_engine::adjustment_brush_cmds::{self as ab, ENTRIES, INDEXED_ALERT, NO_MASK_ERROR};
 use photocraft_engine::paint::MAX_BRUSH_SIZE;
 use serde_json::json;
 
@@ -35,20 +35,32 @@ pub fn kind(app: &PhotocraftApp) -> &'static str {
     }
 }
 
-/// These measured mode changes keep the chosen entry visible but refuse to paint with it (#25443).
+/// These measured mode changes keep the chosen entry visible but refuse to paint with it (#25443, in Lab #28455).
 fn unavailable_kind(app: &PhotocraftApp) -> Option<&'static str> {
     use photocraft_doc::{ColorMode, SampleType};
 
     let st = app.session.active()?;
     let (mode, depth) = (st.doc.mode, st.doc.depth);
     let stored = stored_kind(app);
-    let measured = matches!((stored, mode, depth), ("colorVibrance" | "grain", ColorMode::Grayscale, _) | ("colorVibrance", ColorMode::Rgb, SampleType::F32));
+    let measured = matches!(
+        (stored, mode, depth),
+        ("colorVibrance" | "grain", ColorMode::Grayscale, _) | ("colorVibrance", ColorMode::Rgb, SampleType::F32) | ("colorVibrance", ColorMode::Lab, _)
+    );
     (measured && !ab::enabled_in(stored, mode, depth)).then_some(stored)
+}
+
+/// Keeps the tool's options in step with the active layer: the dropdown's kind, and Add wherever a stroke would make
+/// a new layer, as Subtract acts on an existing adjustment layer's mask only.
+pub fn follow_active_layer(app: &mut PhotocraftApp) {
+    follow_kind(app);
+    if app.ui.tool_options.adjustment_brush_subtract && !ab::paints_active(&app.session, kind(app)) {
+        app.ui.tool_options.adjustment_brush_subtract = false;
+    }
 }
 
 /// Selecting an adjustment layer sets the dropdown to its kind, once per selection, so a later
 /// pick in the dropdown sticks.
-pub fn follow_active_layer(app: &mut PhotocraftApp) {
+fn follow_kind(app: &mut PhotocraftApp) {
     let active = app.session.active().and_then(|st| st.active_layer).map(|l| l.0);
     if app.ui.tool_options.adjustment_brush_followed == active {
         return;
@@ -62,8 +74,11 @@ pub fn follow_active_layer(app: &mut PhotocraftApp) {
 }
 
 /// Subtract (black over white) or Add (white over black): the mode and the colours the stroke
-/// paints the mask with.
+/// paints the mask with. Subtract does nothing where a stroke would make a new layer.
 pub fn set_subtract(app: &mut PhotocraftApp, subtract: bool) {
+    if subtract && !ab::paints_active(&app.session, kind(app)) {
+        return;
+    }
     app.ui.tool_options.adjustment_brush_subtract = subtract;
     let (fg, bg) = if subtract { ("#000000", "#ffffff") } else { ("#ffffff", "#000000") };
     if let Err(e) = app.run("tools.setColors", json!({"foreground": fg, "background": bg})) {
@@ -86,6 +101,18 @@ pub fn press_refused(app: &mut PhotocraftApp) -> bool {
         let _ = crate::dialogs::alerts::alert(app, indexed_alert());
     }
     indexed
+}
+
+/// A press that would paint the mask of a hidden adjustment layer: an alert that says so, and no stroke (#31672).
+pub fn hidden_refused(app: &mut PhotocraftApp) -> bool {
+    follow_active_layer(app);
+    // `finish_stroke` has its own alert for an entry the document can't take.
+    if unavailable_kind(app).is_some() || ab::hidden_refusal(&app.session, kind(app)).is_none() {
+        return false;
+    }
+    let message = crate::i18n::fmt(tl!(crate::brush_refusal::HIDDEN), &[("tool", tl!("adjustment brush"))]);
+    let _ = crate::dialogs::alerts::alert(app, message);
+    true
 }
 
 /// Whether a press of `tool` is a "Choose an object" click or drag (#17619, #17620): the Adjustment
@@ -221,6 +248,10 @@ pub fn finish_stroke(app: &mut PhotocraftApp, tool: Tool, points: &[[f64; 3]], l
         }
         Err(e) if e.contains(INDEXED_ALERT) => {
             let _ = crate::dialogs::alerts::alert(app, indexed_alert());
+        }
+        Err(e) if e.contains(NO_MASK_ERROR) => {
+            app.ui.status = tl!("The active adjustment layer has no layer mask to paint on. Add a layer mask first.").into();
+            app.ui.status_error = true;
         }
         Err(e) => {
             app.ui.status = e;
@@ -443,6 +474,10 @@ mod adjustment_brush_choose_rect_tests;
 #[cfg(test)]
 #[path = "../adjustment_brush_tool_tests.rs"]
 mod adjustment_brush_tool_tests;
+
+#[cfg(test)]
+#[path = "../adjustment_brush_greyed_in_lab_tests.rs"]
+mod adjustment_brush_greyed_in_lab_tests;
 
 #[cfg(test)]
 #[path = "../adjustment_brush_greyed_entry_tests.rs"]
