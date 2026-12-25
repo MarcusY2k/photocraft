@@ -248,6 +248,9 @@ mod type_work_path_ends_edit_tests;
 mod arrange_menu_icons_tests;
 
 #[cfg(test)]
+mod workspace_menu_entries_tests;
+
+#[cfg(test)]
 mod combine_shapes_menu_entries_tests;
 
 #[cfg(test)]
@@ -269,6 +272,9 @@ mod proof_keys_in_dialog_tests;
 mod transform_presets_background_alert_tests;
 #[cfg(test)]
 mod wia_no_device_tests;
+
+#[cfg(test)]
+mod workspace_alternate_shortcuts_tests;
 
 #[cfg(test)]
 mod open_recent_tests {
@@ -498,3 +504,6 @@ mod view_snap_per_document_tests;
 
 #[cfg(test)]
 mod view_show_per_document_tests;
+
+#[cfg(test)]
+mod file_menu_close_save_block_tests;

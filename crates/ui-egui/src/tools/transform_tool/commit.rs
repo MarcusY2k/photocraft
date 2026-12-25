@@ -381,13 +381,19 @@ fn whole_if_noise(v: f64) -> f64 {
     if (v - whole).abs() < GRID_NOISE { whole } else { v }
 }
 
-/// A click outside the box, at `at` in document units (`ApplyBy::ClickOutside`): clicking the pasteboard or
-/// another layer's pixels commits; a click outside the box where only the Background has pixels does nothing and
-/// the box stays open (#11100). The commit doesn't pick the layer under the click: as in the reference
-/// application, that takes a second click (#8208). A click moves nothing, so there is no box to restore.
-pub fn apply_click(app: &mut PhotocraftApp, at: Point) {
+/// A click outside the box, at `at` in document units (`ApplyBy::ClickOutside`). `near`: within the zone around a
+/// Free Transform box ([`super::draw`]), where a layer's box stays open wherever the click lands (measured in the
+/// reference application, #28323). For what was not measured there (Transform Selection, a path or mask target,
+/// artboard documents, a turned box, the other modes) clicking the pasteboard or another layer's pixels commits, and
+/// a click where only the Background has pixels leaves the box open (#11100). The commit
+/// doesn't pick the layer under the click: as in the reference application, that takes a second click (#8208). A click
+/// moves nothing, so there is no box to restore.
+pub fn apply_click(app: &mut PhotocraftApp, at: Point, near: bool) {
     let at = [at.x, at.y];
     let Some(t) = app.ui.transform.as_ref() else { return };
+    if near && distance_decides(app, t) {
+        return;
+    }
     if on_pasteboard(app, at) || on_other_layer(app, t, at) {
         apply_box(app);
     }
@@ -398,12 +404,18 @@ pub fn apply_click(app: &mut PhotocraftApp, at: Point) {
 /// so the click rule of [`apply_click`] stays: Transform Selection, a path or mask target, and artboard documents.
 pub fn apply_far_press(app: &mut PhotocraftApp, at: Point) {
     let Some(t) = app.ui.transform.as_ref() else { return };
-    let layer_box = !t.selection && t.path.is_none() && t.target.is_none();
-    if layer_box && app.session.active().is_some_and(|st| boards_span(&st.doc).is_none()) {
+    if distance_decides(app, t) {
         apply_box(app);
     } else {
-        apply_click(app, at);
+        apply_click(app, at, false);
     }
+}
+
+/// Whether only the distance to the box decides what a click outside it does, not what lies under the pointer: for a
+/// layer's box in a document that shows no artboards (#25012, #28323).
+fn distance_decides(app: &PhotocraftApp, t: &FreeTransform) -> bool {
+    let layer_box = !t.selection && t.path.is_none() && t.target.is_none();
+    layer_box && app.session.active().is_some_and(|st| boards_span(&st.doc).is_none())
 }
 
 /// Commits the Frame tool's auto-opened session when one of this pass's `edits` ends a box gesture, and clears the
@@ -486,7 +498,8 @@ fn opens_export_dialog(id: &str) -> bool {
     matches!(id, "file.export.exportAs" | "layer.exportAs")
 }
 
-/// The document the open box belongs to, `None` without a box.
+/// The document the open transform box stands on. A box whose commit still runs in the background stays open after the
+/// user switched to another document.
 pub(crate) fn transform_document(app: &PhotocraftApp) -> Option<DocId> {
     app.ui.transform.as_ref()?;
     app.transform_preview.as_ref().map(|preview| preview.doc.id)
@@ -498,9 +511,7 @@ pub(crate) fn unsaved_transform(app: &PhotocraftApp) -> Option<DocId> {
         (Some(_), Some(_)) => transform.warp_differs_from_opening(),
         _ => !transform.untouched(),
     };
-    // A bend held while a box mode is picked is still on screen and commits with the box.
-    let holds_warp = app.transform_preview.as_ref().is_some_and(|pv| pv.held.is_some());
-    let has_unsaved_change = has_unsaved_change || holds_warp;
+    let has_unsaved_change = has_unsaved_change || super::holds_bend(app);
     (committing(app).is_some() || has_unsaved_change).then(|| transform_document(app)).flatten()
 }
 
@@ -1050,6 +1061,10 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> Option<bool> {
     {
         return Some(false);
     }
+    // Also while the commit is still being applied, when the document has the old pixels (#27059).
+    if super::holds_clipboard(app, id) {
+        return Some(false);
+    }
     if committing(app).is_some() {
         return box_command(id).then_some(false);
     }
@@ -1057,7 +1072,7 @@ pub fn is_enabled(app: &PhotocraftApp, id: &str) -> Option<bool> {
         // Content-Aware Scale's box only scales: no switching it to another transform or Warp.
         "edit.freeTransform" | "edit.freeTransformCopy" if t.content_aware.is_some() => Some(false),
         i if i.starts_with("edit.transform.") && t.content_aware.is_some() => Some(false),
-        "edit.undo" => Some(t.session.can_undo()),
+        "edit.undo" => Some(t.session.can_undo() && !undo_leaves_opening_warp(app)),
         "edit.redo" => Some(t.session.can_redo()),
         // No Toggle Last State or history jump under the box, and one box at a time.
         "edit.toggleLastState" | "history.selectState" | "edit.contentAwareScale" | "edit.puppetWarp" => Some(false),
@@ -1174,8 +1189,23 @@ pub(super) fn on_screen(preset: TransformPreset, b: &BoxState) -> TransformPrese
     }
 }
 
+/// Whether the next Undo would take back the Warp phase the Warp command opened the session with. The session
+/// records entering Warp as its first step; the box before it was never shown, so Undo does not go there (#29243).
+fn undo_leaves_opening_warp(app: &PhotocraftApp) -> bool {
+    let (Some(t), Some(pv)) = (app.ui.transform.as_ref(), app.transform_preview.as_ref()) else { return false };
+    if !pv.opened_in_warp || t.session.warp().is_none() {
+        return false;
+    }
+    // Tried on a copy: a change not yet at rest is a step of its own only once `undo` records it.
+    let mut before = t.session.clone();
+    before.undo() && before.warp().is_none() && !before.can_undo()
+}
+
 /// Undo (or redo) one step of the open session; nothing mid-drag or with no step to take.
 fn step(app: &mut PhotocraftApp, redo: bool) -> serde_json::Value {
+    if !redo && undo_leaves_opening_warp(app) {
+        return serde_json::Value::Null;
+    }
     let Some(t) = app.ui.transform.as_mut() else { return serde_json::Value::Null };
     let had_warp = t.session.warp().is_some();
     // The warp a step out of Warp mode leaves: a Redo's may be a hold (a box mode picked in Warp mode, #12493), an

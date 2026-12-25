@@ -393,8 +393,15 @@ impl<'a> ToolScope<'a> {
 }
 
 /// Why a press with `tool` must not start: it would paint on or move a hidden target layer (the engine refuses the
-/// command; refusing the press keeps the live stroke from drawing first).
-fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
+/// command; refusing the press keeps the live stroke from drawing first). `alt`: ⌥ is held, which flips the Eraser's
+/// Erase to History.
+fn hidden_target(app: &PhotocraftApp, tool: Tool, alt: bool) -> Option<&'static str> {
+    // A plain Eraser stroke may paint a mask inside a hidden group (#28515), so the check gets its flag and its target,
+    // which a filter mask targeted in the Layers panel has in the app only. Erase to History keeps the general check.
+    if tool == Tool::Eraser && crate::eraser_ui::planned_drag_tool(app, tool, alt, false) == Some(Tool::Eraser) {
+        let params = serde_json::json!({"erase": true, "target": super::paint_target(app)});
+        return photocraft_engine::hidden_target::refusal(&app.session, "paint.stroke", &params);
+    }
     let cmd = match tool {
         Tool::Move => "layer.translate",
         Tool::RedEye => "paint.redEye",
@@ -413,11 +420,11 @@ fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
 /// The press-time refusals: a hidden target layer, and for the tools with an alert in `brush_refusal` a locked layer or
 /// a group's pixels. Those tools say why in an alert; the other tools say a hidden target in the status bar. True when
 /// the press is refused.
-fn press_refused(app: &mut PhotocraftApp, tool: Tool, context: crate::brush_refusal::PressContext) -> bool {
+fn press_refused(app: &mut PhotocraftApp, tool: Tool, alt: bool, context: crate::brush_refusal::PressContext) -> bool {
     if crate::eraser_ui::background_eraser_blocked(app, tool) {
         return true;
     }
-    let hidden = hidden_target(app, tool);
+    let hidden = hidden_target(app, tool, alt);
     if let Some(message) = crate::brush_refusal::alert_for_press(app, tool, hidden.is_some(), context) {
         let _ = crate::dialogs::alerts::alert(app, message);
         return true;
@@ -691,9 +698,11 @@ impl Preflight<'_, '_> {
         };
         self.scope.with_app(|app| {
             // The Adjustment Brush paints a new layer's mask whatever the active layer is (hidden, locked, a group or
-            // type): only Indexed Color refuses it (#12519).
+            // type): only Indexed Color refuses it (#12519), and a hidden adjustment layer whose own mask it would
+            // paint (#31672). An Alt-click that samples a colour paints nothing, so a hidden layer does not stop it.
             if tool == Tool::AdjustmentBrush {
-                return crate::adjustment_brush::press_refused(app);
+                return crate::adjustment_brush::press_refused(app)
+                    || (!super::cursor_policy::adjustment_brush_alt_samples(app, mods) && crate::adjustment_brush::hidden_refused(app));
             }
             // Auto-Select's press picks the layer to move, so the hidden active layer is not its target.
             // ⌘ flips Auto-Select only in the Move tool itself, not in the Move that ⌘ summons (#9619).
@@ -702,7 +711,7 @@ impl Preflight<'_, '_> {
             // The Spot Healing Brush's Alt-click heals nothing whatever the target is, so its alert comes before the
             // target-painting refusals (#12563).
             let refused = crate::retouch_ui::spot_healing_alt_click(app, tool, mods)
-                || (!picks && press_refused(app, tool, context))
+                || (!picks && press_refused(app, tool, mods.alt, context))
                 || crate::rasterize_prompt::intercept(app, tool, at[0], at[1], pressure)
                 || refuse_group(app, tool)
                 || crate::retouch_ui::clone_stamp_without_source(app, tool);
@@ -1278,6 +1287,12 @@ pub(crate) fn cancel_document_gesture(app: &mut PhotocraftApp, ctx: &egui::Conte
     if ToolHost::in_gesture(ctx, host.canvas_id()) {
         tool_changed(app, ctx, host);
     }
+}
+
+/// Whether a painting stroke is being drawn with its gesture still running, on any canvas. The stroke's record alone can
+/// outlive the gesture: after a tool change in mid-stroke the release goes to the new tool (#27470).
+pub(crate) fn stroke_held(app: &PhotocraftApp) -> bool {
+    app.canvas_tools.paint.stroke.is_some() && app.canvas_tools.gesture_on.is_some_and(|(_, host)| ToolHost::in_gesture(app.ctx(), host.canvas_id()))
 }
 
 /// Whether the active document's own canvas has a gesture running, for the readers with no `Context` at hand.
