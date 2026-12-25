@@ -210,7 +210,7 @@ fn a_brightness_contrast_layer_sets_the_dropdown_to_light() {
 }
 
 /// A Brightness/Contrast layer without a mask can't be painted in 8 bit RGB, and Light can't make a layer
-/// there, so selecting it leaves the chosen adjustment alone, as a Grain layer does.
+/// there, so selecting it leaves the chosen adjustment alone.
 #[test]
 fn selecting_a_maskless_brightness_contrast_layer_keeps_the_chosen_adjustment() {
     let mut app = app();
@@ -222,14 +222,33 @@ fn selecting_a_maskless_brightness_contrast_layer_keeps_the_chosen_adjustment() 
     assert_eq!(crate::adjustment_brush::kind(&app), "curves");
 }
 
-/// The brush can't paint Grain, so selecting a Grain layer leaves the chosen adjustment alone.
+/// A stroke on an adjustment layer without a mask changes nothing and says why (#31669); with another kind
+/// picked it makes that layer above.
 #[test]
-fn selecting_a_grain_layer_keeps_the_chosen_adjustment() {
+fn a_stroke_on_a_maskless_adjustment_layer_changes_nothing_and_says_why() {
+    let mut app = app();
+    app.run("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+    app.run("layer.layerMask.delete", json!({})).unwrap();
+    app.sync_views();
+    let before = (layers(&app), steps(&app), active(&app).id);
+    stroke(&mut app, 100.0);
+    assert_eq!(crate::adjustment_brush::kind(&app), "invert");
+    assert_eq!((layers(&app), steps(&app), active(&app).id), before);
+    assert!(app.ui.status_error && app.ui.status.contains("no layer mask"), "{}", app.ui.status);
+
+    app.ui.tool_options.adjustment_brush_kind = "levels".into();
+    stroke(&mut app, 100.0);
+    assert_eq!((layers(&app), active(&app).name.as_str()), (before.0 + 1, "Levels 1"));
+}
+
+/// The brush paints Grain (#25442), so selecting a Grain layer picks it.
+#[test]
+fn selecting_a_grain_layer_sets_the_dropdown() {
     let mut app = app();
     app.ui.tool_options.adjustment_brush_kind = "curves".into();
     app.run("layer.newAdjustmentLayer.grain", json!({"amount": 40})).unwrap();
     crate::adjustment_brush::follow_active_layer(&mut app);
-    assert_eq!(crate::adjustment_brush::kind(&app), "curves");
+    assert_eq!(crate::adjustment_brush::kind(&app), "grain");
 }
 
 #[test]
