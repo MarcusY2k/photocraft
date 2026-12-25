@@ -66,6 +66,10 @@ pub(crate) fn each_pass(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if crate::jobs_ui::batch_preview_key(app).is_some() {
         return;
     }
+    if shows_empty_workspace(app) {
+        // No canvas to register: Tab still hides the panels, as over a document (#27196).
+        craft::ui::runtime::focus::host_empty_canvas(ctx);
+    }
     crate::gradient_ui::live_overlay::prune_shared_selections(app);
     retain_gpu_documents(app);
     publish_shown(app);
@@ -83,6 +87,12 @@ pub(crate) fn each_pass(app: &mut PhotocraftApp, ctx: &egui::Context) {
     crate::layer_picker::prune(app);
     // A crop left pending when another tool was picked is applied or dropped.
     crate::crop_ui::each_pass(app);
+}
+
+/// Whether the document area is the empty workspace: no document open, opening or waiting on its open
+/// prompt, and not the Home screen.
+fn shows_empty_workspace(app: &mut PhotocraftApp) -> bool {
+    app.session.documents().is_empty() && app.jobs.opens.is_empty() && !crate::open_prompt::waiting(app) && !app.home_screen_up()
 }
 
 /// Where each pane of Window › Arrange's n-up or Tile arrangement is in `rect`, with the document it shows: pane `i` is
@@ -154,12 +164,13 @@ pub(crate) fn arranged_view_cells(app: &PhotocraftApp, rect: Rect) -> Option<Vec
     Some(panes.into_iter().map(|(key, d, cell)| (CanvasHost { view: key.view, ..CanvasHost::main(d) }, d, cell)).collect())
 }
 
-/// The heights of a pane's tab bar (a tab's, or a title's with Large Tabs on) and of its status bar.
+/// The heights of a pane's tab bar (a tab's, or a title's with Large Tabs on) and of its status bar, 0 in the screen
+/// modes that show none.
 fn pane_bar_heights(app: &PhotocraftApp) -> (f32, f32) {
     StyleCx::with_root(app.ctx(), |cx| {
         let size = &cx.tokens.size.bar;
         let tabs = if crate::prefs_ui::large_tabs(app) { size.title } else { size.tab };
-        (tabs, size.status)
+        (tabs, if app.ui.view.shows_status_bar() { size.status } else { 0.0 })
     })
 }
 
@@ -458,6 +469,10 @@ mod arrange_closed_pane_tests;
 mod arrange_keeps_zoom_tests;
 
 #[cfg(test)]
+#[path = "document_tab_consolidate_enabled_tests.rs"]
+mod document_tab_consolidate_enabled_tests;
+
+#[cfg(test)]
 #[path = "status_bar_in_document_area_tests.rs"]
 mod status_bar_in_document_area_tests;
 
@@ -480,3 +495,7 @@ mod eyedropper_inactive_document_tests;
 #[cfg(test)]
 #[path = "eyedropper_views_tests.rs"]
 mod eyedropper_views_tests;
+
+#[cfg(test)]
+#[path = "tab_without_document_tests.rs"]
+mod tab_without_document_tests;

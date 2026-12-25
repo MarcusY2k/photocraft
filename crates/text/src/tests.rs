@@ -250,6 +250,94 @@ fn tabs_keep_point_text_alignment() {
 }
 
 #[test]
+fn justify_all_keeps_tab_stops_and_stretches_only_the_last_field() {
+    let mut engine = TextEngine::new();
+    for fractional_widths in [true, false] {
+        for text in ["a b\tc d", "a b\tc d\te f"] {
+            let shape = TextShape::Box { x: 0.0, y: 0.0, width: 400.0, height: 100.0 };
+            let layer = TextLayer { shape, fractional_widths, ..point(text, 12.0) };
+            let natural = engine.layout(&with_para(layer.clone(), ParagraphStyle { align: TextAlign::JustifyLeft, ..Default::default() }), 72.0);
+            let justified = engine.layout(&with_para(layer, ParagraphStyle { align: TextAlign::JustifyAll, ..Default::default() }), 72.0);
+            for (tab, _) in text.match_indices('\t') {
+                assert!((cluster_x(&justified, tab + 1) - cluster_x(&natural, tab + 1)).abs() < 0.01, "{text:?}");
+            }
+            assert!((justified.lines[0].x1 - 400.0).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn justify_all_expands_only_the_final_lines_word_spaces() {
+    let mut engine = TextEngine::new();
+    let text = "  Nova blue sky  ";
+    let layer = TextLayer { shape: TextShape::Box { x: 0.0, y: 0.0, width: 300.0, height: 100.0 }, ..point(text, 20.0) };
+    let natural = engine.layout(&with_para(layer.clone(), ParagraphStyle { align: TextAlign::JustifyLeft, ..Default::default() }), 72.0);
+    let justified = engine.layout(&with_para(layer, ParagraphStyle { align: TextAlign::JustifyAll, ..Default::default() }), 72.0);
+    assert_eq!(justified.lines.len(), 1);
+    assert!((justified.lines[0].x1 - 300.0).abs() < 0.01);
+
+    let space_growth: Vec<f32> = natural
+        .clusters
+        .iter()
+        .zip(&justified.clusters)
+        .filter_map(|(before, after)| {
+            let growth = after.advance - before.advance;
+            if [6, 11].contains(&before.range.start) {
+                Some(growth)
+            } else {
+                assert!(growth.abs() < 0.01, "only spaces between words should grow: {after:?}");
+                None
+            }
+        })
+        .collect();
+    assert_eq!(space_growth.len(), 2);
+    let extra = justified.lines[0].x1 - natural.lines[0].x1;
+    assert!(extra > 0.0);
+    assert!(space_growth.iter().all(|growth| (growth - extra / 2.0).abs() < 0.01));
+
+    for ((before, after), range) in natural.glyphs.iter().zip(&justified.glyphs).zip(&natural.glyph_ranges) {
+        let spaces_before = [6, 11].into_iter().filter(|space| *space < range.start).count();
+        assert!((after.x - before.x - extra * spaces_before as f32 / 2.0).abs() < 0.01, "glyph at {range:?} should move with its word");
+    }
+}
+
+#[test]
+fn justify_all_keeps_a_right_to_left_final_line_inside_its_box() {
+    let mut engine = TextEngine::new();
+    let text = "שלום עולם";
+    let layer = TextLayer { shape: TextShape::Box { x: 0.0, y: 0.0, width: 300.0, height: 100.0 }, ..point(text, 20.0) };
+    let style = ParagraphStyle { align: TextAlign::JustifyAll, direction: TextDirection::Rtl, first_line_indent_pt: 20.0, ..Default::default() };
+    let justified = engine.layout(&with_para(layer, style), 72.0);
+    let line = &justified.lines[0];
+    assert!(line.x0.abs() < 0.01 && (line.x1 - 280.0).abs() < 0.01, "{line:?}");
+    let (left, right) = justified
+        .clusters
+        .iter()
+        .filter(|c| text.get(c.range.clone()) != Some(" "))
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(left, right), c| (left.min(c.x), right.max(c.x + c.advance)));
+    assert!((left - line.x0).abs() < 0.01 && (right - line.x1).abs() < 0.01, "{left}..{right}, {line:?}");
+}
+
+#[test]
+fn justify_all_preserves_fallback_for_non_ascii_spaces() {
+    let mut engine = TextEngine::new();
+    for text in ["Nova\u{a0}blue", "1.\u{2007}Nova", "東京\u{3000}大阪"] {
+        let layer = TextLayer { shape: TextShape::Box { x: 0.0, y: 0.0, width: 300.0, height: 100.0 }, ..point(text, 20.0) };
+        let justified = engine.layout(&with_para(layer, ParagraphStyle { align: TextAlign::JustifyAll, ..Default::default() }), 72.0);
+        assert!((justified.lines[0].x1 - 300.0).abs() < 0.01, "{text:?}: {:?}", justified.lines[0]);
+    }
+}
+
+#[test]
+fn justify_all_keeps_a_single_rtl_cluster_at_the_right_edge() {
+    let mut engine = TextEngine::new();
+    let layer = TextLayer { shape: TextShape::Box { x: 0.0, y: 0.0, width: 300.0, height: 100.0 }, ..point("א", 20.0) };
+    let style = ParagraphStyle { align: TextAlign::JustifyAll, direction: TextDirection::Rtl, ..Default::default() };
+    let justified = engine.layout(&with_para(layer, style), 72.0);
+    assert!((justified.lines[0].x1 - 300.0).abs() < 0.01, "{:?}", justified.lines[0]);
+}
+
+#[test]
 fn metrics_are_stable_and_scale_with_dpi() {
     let mut e = TextEngine::new();
     let a = e.layout(&point("Hamburgefonstiv", 12.0), 72.0);
@@ -1207,6 +1295,49 @@ fn postscript_name_of_a_variable_instance_lays_out_at_that_instance() {
     let explicit = width(&mut e, CharStyle { variations: axes, ..base });
     assert!(explicit < family * 0.9, "the condensed light axes are narrower: {explicit} vs {family}");
     assert!((instance - explicit).abs() < 0.5, "{ps}: {instance} px, its axes: {explicit} px, default instance: {family} px");
+}
+
+/// #28577: a Cylinder's seven values survive the PSD descriptor, which then has no bend, and a
+/// click on the bent glyphs finds its place in the flat line. Values that describe no cylinder,
+/// or none a renderer can hold, draw the type flat.
+#[test]
+fn a_cylinder_round_trips_and_takes_clicks() {
+    use photocraft_doc::text::TextWarp;
+    let mut e = TextEngine::new();
+    let mut t = point("WARPED TEXT", 24.0);
+    t.transform = Affine::translate(20.0, 60.0);
+    let layout = e.layout(&t, 72.0);
+    let [x0, y0, x1, y1] = layout.bounds().unwrap().map(f64::from);
+    let cylinder = |values: Vec<f64>| Some(TextWarp { style: "warpCylinder".into(), horizontal: true, values, ..Default::default() });
+    t.warp = cylinder(vec![x0, y1, x1, y0, 0.5, 0.5, 0.9]);
+
+    let bytes = crate::psd::build_tysh(&t, 72.0, None).unwrap();
+    assert!(crate::psd::parse_tysh(&bytes).unwrap().warp.is_some_and(|w| w.get("warpValue").is_none()));
+    assert_eq!(crate::psd::text_layer_from_tysh(&bytes, 72.0).unwrap().warp, t.warp);
+
+    // Another style's seven values are not its own: it keeps its bend.
+    let arc = TextWarp { style: "warpArc".into(), value: 60.0, values: vec![1.0; 7], ..t.warp.clone().unwrap() };
+    let bytes = crate::psd::build_tysh(&TextLayer { warp: Some(arc.clone()), ..t.clone() }, 72.0, None).unwrap();
+    assert_eq!(crate::psd::text_layer_from_tysh(&bytes, 72.0).unwrap().warp, Some(TextWarp { values: vec![], ..arc }));
+
+    let warp = crate::render::layout_warp(&layout, t.warp.as_ref()).unwrap();
+    // Ink above and below the text box (a baseline shift) keeps its height.
+    let x = (x0 + x1) / 2.0;
+    let ys = [y0 - 60.0, y0 - 30.0, y0, y1, y1 + 30.0].map(|y| warp.apply(x, y).1);
+    assert!(ys.windows(2).all(|w| w[1] - w[0] > 10.0), "{ys:?}");
+    for f in [0.2, 0.5, 0.8] {
+        let (x, y) = (x0 + f * (x1 - x0), (y0 + y1) / 2.0);
+        let drawn = warp.apply(x, y);
+        let back = warp.unapply(drawn.0, drawn.1).unwrap();
+        assert!((back.0 - x).abs() < 0.1 && (back.1 - y).abs() < 0.1, "{back:?} vs {:?}", (x, y));
+    }
+
+    for bad in [vec![], vec![x1, y1, x0, y0, 0.5, 0.5, 0.9], vec![0.0, 1.0, 1e300, 0.0, 0.5, 0.5, 0.9], vec![f64::NAN; 7]] {
+        assert!(crate::render::layout_warp(&layout, cylinder(bad).as_ref()).is_none());
+    }
+    // The largest values still drawn must not blow up the raster.
+    t.warp = cylinder(vec![-1e7, 1e7, 1e7, -1e7, 1e7, 1e7, 1.0]);
+    let _ = e.render(&t, 72.0, PixelFormat::RGBA8);
 }
 
 #[test]
@@ -2307,7 +2438,14 @@ fn psd_round_trips_antialias_opentype_and_warp() {
     for aa in [AntiAlias::Windows, AntiAlias::WindowsLcd, AntiAlias::Crisp, AntiAlias::None] {
         let mut t = styled("1/2 Swash", style.clone());
         t.antialias = aa;
-        t.warp = Some(TextWarp { style: "warpFlag".into(), value: -35.0, horizontal_distortion: 10.0, vertical_distortion: 0.0, horizontal: false });
+        t.warp = Some(TextWarp {
+            style: "warpFlag".into(),
+            value: -35.0,
+            horizontal_distortion: 10.0,
+            vertical_distortion: 0.0,
+            horizontal: false,
+            ..Default::default()
+        });
         let bytes = crate::psd::build_tysh(&t, 72.0, None).unwrap();
         let back = crate::psd::text_layer_from_tysh(&bytes, 72.0).unwrap();
         assert_eq!(back.antialias, aa);
@@ -3476,7 +3614,14 @@ fn tysh_trailing_bounds_are_f32() {
     let plain = crate::psd::build_tysh(&point("Type", 20.0), 72.0, Some(ink)).unwrap();
     assert_eq!(tail(&plain), [0.0; 4]);
     let warped = TextLayer {
-        warp: Some(TextWarp { style: "warpArc".into(), value: 50.0, horizontal_distortion: 0.0, vertical_distortion: 0.0, horizontal: true }),
+        warp: Some(TextWarp {
+            style: "warpArc".into(),
+            value: 50.0,
+            horizontal_distortion: 0.0,
+            vertical_distortion: 0.0,
+            horizontal: true,
+            ..Default::default()
+        }),
         ..point("Type", 20.0)
     };
     let bytes = crate::psd::build_tysh(&warped, 72.0, Some(ink)).unwrap();
@@ -4180,7 +4325,14 @@ fn per_colour_passes_match_full_size_passes() {
             text: text.into(),
             runs: runs(true),
             transform: Affine::translate(10.0, 60.0),
-            warp: Some(TextWarp { style: "warpArc".into(), value: 40.0, horizontal_distortion: 0.0, vertical_distortion: 0.0, horizontal: true }),
+            warp: Some(TextWarp {
+                style: "warpArc".into(),
+                value: 40.0,
+                horizontal_distortion: 0.0,
+                vertical_distortion: 0.0,
+                horizontal: true,
+                ..Default::default()
+            }),
             ..Default::default()
         },
     ];

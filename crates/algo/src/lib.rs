@@ -18,6 +18,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(test)]
+mod add_noise_strength_tests;
 pub mod art_history;
 mod artistic;
 mod artistic_fx;
@@ -26,6 +28,8 @@ mod blur;
 mod blur2;
 pub mod camera_raw;
 pub mod channel_noise;
+#[cfg(test)]
+mod color_halftone_lab_tests;
 pub mod color_to_alpha;
 pub mod content_aware;
 pub mod convolution;
@@ -82,6 +86,7 @@ pub mod remove;
 mod render;
 pub mod render2;
 pub mod resample;
+pub mod resize_noise;
 pub mod retouch;
 pub mod scale_axes;
 pub mod scancrop;
@@ -558,6 +563,11 @@ pub enum FilterParams {
     },
 
     // ---- Other ----
+    /// Fixed 3×3 Blur kernel `[0 1 0; 1 4 1; 0 1 0] / 8`. Colour is weighted by alpha, unless the
+    /// layer's transparency is locked: then alpha stays and empty neighbours are left out.
+    Blur {
+        transparency_locked: bool,
+    },
     /// 5×5 kernel (row-major, centre = index 12), divided by `scale`, plus `offset` levels.
     Custom {
         kernel: Vec<f32>,
@@ -654,7 +664,7 @@ impl FilterParams {
             FilterParams::MotionBlur { distance, .. } => Halo::Radius(((distance.abs() / 2.0).ceil() as i32).saturating_add(2)),
             FilterParams::Mosaic { cell_size } => Halo::Radius((cell_size.max(1.0).ceil() as i32).saturating_add(1)),
             FilterParams::Emboss { height, .. } => Halo::Radius((height.abs().ceil() as i32).saturating_add(2)),
-            FilterParams::FindEdges => Halo::Radius(1),
+            FilterParams::Blur { .. } | FilterParams::FindEdges => Halo::Radius(1),
             FilterParams::AddNoise { .. } | FilterParams::Solarize | FilterParams::Invert | FilterParams::Desaturate => Halo::Radius(0),
             FilterParams::Average
             | FilterParams::RadialBlur { .. }
@@ -808,6 +818,7 @@ impl FilterParams {
             FilterParams::FieldBlur { .. } => "Field Blur",
             FilterParams::SpinBlur { .. } => "Spin Blur",
             FilterParams::PathBlur { .. } => "Path Blur",
+            FilterParams::Blur { .. } => "Blur",
             FilterParams::Custom { .. } => "Custom",
             FilterParams::HsbHsl { .. } => "HSB/HSL",
             FilterParams::ColorToAlpha { .. } => "Color to Alpha",
@@ -1070,6 +1081,7 @@ pub fn kernel(params: &FilterParams, src: &Image, out: Rect, ctx: &Ctx) -> Vec<f
         FilterParams::FieldBlur { pins } => gallery::field(src, out, ctx, pins),
         FilterParams::SpinBlur { pins } => gallery::spin(src, out, ctx, pins),
         FilterParams::PathBlur { paths } => gallery::path(src, out, ctx, paths),
+        FilterParams::Blur { transparency_locked } => other2::blur_kernel(src, out, ctx, *transparency_locked),
         FilterParams::Custom { kernel, scale, offset } => other2::custom(src, out, ctx, kernel, *scale, *offset),
         FilterParams::HsbHsl { input, output } => other2::hsb_hsl(src, out, ctx, *input, *output),
         FilterParams::HdrToning(options) => tone::checked_hdr::run_image(src, out, ctx, options),
@@ -1645,6 +1657,9 @@ fn apply_tiled_with_impl(
                 None => Some(kernel(params, src, *t, &ctx)),
             },
             (None, None) => match *params {
+                FilterParams::Blur { transparency_locked } if fmt.sample == photocraft_color::SampleType::U8 => {
+                    Some(other2::blur_kernel_u8(src, *t, &ctx, transparency_locked))
+                }
                 FilterParams::UnsharpMask { amount, radius, threshold } => sharpen::exact::run(src, *t, &ctx, amount, radius, threshold, ctl),
                 FilterParams::SmartSharpen { amount, radius, reduce_noise } => {
                     let fast = preview_scale

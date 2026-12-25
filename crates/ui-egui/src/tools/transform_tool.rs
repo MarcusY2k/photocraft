@@ -24,9 +24,9 @@ use crate::state::{FreeTransform, MadeLayer, SessionWarp, Tool};
 
 mod begin;
 mod clip;
-pub(crate) use begin::video_layer_to_convert;
 #[cfg(test)]
 pub(crate) use begin::{SMART_FILTERS_GROUP, SMART_FILTERS_KEPT, SMART_FILTERS_ONE, SMART_FILTERS_PREF, SMART_FILTERS_SEVERAL};
+pub(crate) use begin::{refuses_linked, video_layer_to_convert};
 mod commit;
 mod draw;
 mod in_place;
@@ -40,10 +40,10 @@ mod warp;
 pub(crate) use begin::moving_layers;
 #[cfg(test)]
 pub(crate) use begin::moving_texel;
-pub(crate) use begin::{HeldNotice, show_held_notice};
+pub(crate) use begin::{HeldNotice, refuse_locked, show_held_notice};
 pub use begin::{
-    WARP_ONE_LAYER, begin, begin_copy, begin_distorting, begin_from_frame, begin_placed, begin_selection, begin_symmetry, begin_warp, enter_warp, hold_warp,
-    leave_warp, warps_active_layer, warps_type,
+    WARP_ONE_LAYER, begin, begin_copy, begin_distorting, begin_from_frame, begin_placed, begin_rotating, begin_scaling, begin_selection, begin_symmetry,
+    begin_warp, enter_warp, hold_warp, leave_warp, warps_active_layer, warps_type,
 };
 pub(crate) use begin::{begin_content_aware, begin_from_controls, begin_path_target};
 use clip::ClipSource;
@@ -72,6 +72,16 @@ pub(crate) use preview::{poll_preview, read_surface};
 pub(crate) use sharp_type::sharpen_type;
 pub(crate) use warp::{cylinder_values, flat_warp_grid, nudge_step, nudge_warp};
 pub use warp::{edit_session_warp, picked_inner_anchor, picked_split_point, split};
+
+/// Whether the open box holds back `id`: Cut, Copy and Copy Merged read the document's pixels, which
+/// don't have the transform yet, so the reference application greys them until the box is committed
+/// or cancelled (#12876). Only in the box's own document: one still being applied in the background
+/// doesn't stop a copy in another tab. Layer via Copy and Cut make a layer and are a different case.
+pub(crate) fn holds_clipboard(app: &PhotocraftApp, id: &str) -> bool {
+    matches!(id, "edit.copy" | "edit.cut" | "edit.copyMerged")
+        && app.ui.transform.is_some()
+        && transform_document(app).is_none_or(|home| app.active_doc_id().ok() == Some(home))
+}
 
 /// Opens a prepared box once its job has landed (see [`Preparing`]).
 type FinishPrepared = Box<dyn FnOnce(&mut PhotocraftApp, preview::Prepared) -> Result<(), String>>;
@@ -154,9 +164,10 @@ pub struct OpenPreview {
     /// The clipping group's, or several layers' stack, composite at the Navigator's scale, made when the Navigator
     /// first draws it.
     navigator_styled: std::sync::OnceLock<StyledPreview>,
-    /// The moving texels are read without the layer's style, opacity, fill and the adjustments over
-    /// it, for a composite that lays those on itself. A layer composited only for its unlinked mask
-    /// (#4560) is `styled` with texels that still hold the adjustments over it.
+    /// The moving texels are read without the layer's style and the adjustments over it, for a
+    /// composite that lays those on itself (flattened texels never hold its opacity and fill). A layer
+    /// composited only for its unlinked mask (#4560) or a group's (#27058) is `styled` with texels that
+    /// still hold the adjustments over it.
     bare: bool,
     /// The moving texels were read for the in-place composite ([`preview::Flat::in_place`]): a layer
     /// over the moving one blends with it. Read again when that changes ([`follow_edits`]).
@@ -209,6 +220,9 @@ pub struct OpenPreview {
     /// Each warp Warp mode went on as from a held one, with that hold ([`enter_warp`]): an Undo of that step holds
     /// it again.
     resumed: Vec<(Warp, HeldWarp)>,
+    /// The session was opened by the Warp command, not switched to Warp from an open box: Undo stops at the
+    /// Warp it opened with (#29243, commit.rs `undo_leaves_opening_warp`).
+    opened_in_warp: bool,
     /// Editable type set again at the box's scale in the background (#5901, #25135).
     sharpening: Option<sharp_type::Sharpening>,
     /// The composites of content that has to show in its place in the stack ([`in_place`], #17296).
@@ -266,6 +280,7 @@ impl OpenPreview {
             held: None,
             redo_holds: Vec::new(),
             resumed: Vec::new(),
+            opened_in_warp: false,
             sharpening: None,
             in_place: in_place::InPlace::new(session),
             live_mask: None,
@@ -279,6 +294,11 @@ impl OpenPreview {
 
     pub(crate) fn backdrop(&self) -> &crate::transform_fx::Backdrop {
         &self.backdrop
+    }
+
+    /// Whether the box moves the whole layer, not only its selected part.
+    pub(crate) fn moves_whole(&self) -> bool {
+        self.clip.is_some()
     }
 }
 
@@ -498,6 +518,11 @@ fn quad_to_quad(from: [[f64; 2]; 4], to: [[f64; 2]; 4]) -> Option<Homography> {
     Some(Homography::rect_to_quad(unit, to)?.mul(&Homography::rect_to_quad(unit, from)?.inverse()?))
 }
 
+/// Whether the open box holds a bend while a box mode is picked: it is still on screen and commits with the box.
+pub(crate) fn holds_bend(app: &PhotocraftApp) -> bool {
+    app.transform_preview.as_ref().is_some_and(|pv| pv.held.is_some())
+}
+
 /// The warp held under the open box's mode, carried to where the box is now ([`HeldWarp`]); `None` in Warp mode, with
 /// no warp held, or when the box is degenerate ([`holds_warp`] tells that apart).
 pub(crate) fn held_warp(t: &FreeTransform, pv: &OpenPreview) -> Option<Warp> {
@@ -542,6 +567,12 @@ struct Follow {
 /// Photoshop's alert when Free Transform (⌘T, Edit › Transform, the Move tool's transform controls)
 /// starts on a layer locked in place, by its own lock or a group's.
 pub const LOCKED: &str = "Could not complete the Free Transform command because the layer is locked.";
+
+/// [`LOCKED`] when only a layer linked to the selection is locked in place (#28317).
+pub const LINKED_LOCKED: &str = "Could not complete the Free Transform command because linked layers are locked.";
+
+/// The text of Edit › Transform › Scale when a selected layer is linked to the Background (#28317).
+pub const TRANSFORM_LINKED_LOCKED: &str = "Could not transform because linked layers are locked.";
 
 /// Why Edit › Transform's modes and Warp refuse while Content-Aware Scale's box is open.
 pub const CAS_ONLY_SCALES: &str = "Content-Aware Scale only scales: commit or cancel it first";
@@ -681,6 +712,12 @@ mod background_selection_preview_tests;
 
 #[cfg(test)]
 mod locked_alert_text_tests;
+
+#[cfg(test)]
+mod scale_rotate_locked_alert_tests;
+
+#[cfg(test)]
+mod linked_locked_tests;
 
 #[cfg(test)]
 mod warp_position_lock_selection_tests;
