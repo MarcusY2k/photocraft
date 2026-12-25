@@ -28,6 +28,7 @@ pub(crate) mod background_redraw;
 pub(crate) mod cam_preview;
 pub mod canvas_tool_menu;
 pub mod channel_view;
+pub(crate) mod crop_past_canvas;
 pub(crate) mod cursor_policy;
 mod display;
 pub(crate) mod document_area;
@@ -263,6 +264,9 @@ mod tabs_tests;
 
 #[cfg(test)]
 mod document_tab_menu_position_tests;
+
+#[cfg(test)]
+mod document_tab_consolidate_here_tests;
 
 #[cfg(test)]
 mod document_tab_cycle_order_tests;
