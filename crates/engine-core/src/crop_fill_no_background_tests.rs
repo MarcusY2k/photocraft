@@ -174,7 +174,7 @@ fn a_strip_too_far_from_the_pixels_stays_transparent() {
         let grown = plain(&mut s, &json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()}), true);
         let fill = |cap| {
             let mut doc = grown.clone();
-            let filled = super::fill_uncovered_within(&mut doc, Some(id), &super::Coverage::crop(r, 40, 400), true, cap).unwrap();
+            let filled = super::fill_uncovered_within(&mut doc, Some(id), &super::Coverage::crop(r, 40, 400), None, cap).unwrap();
             let alpha = |y| doc.layer(id).unwrap().surface().unwrap().rgba(20, y)[3];
             (filled, alpha(5) > 0.9, near && alpha(415) > 0.9)
         };
@@ -203,6 +203,6 @@ fn a_long_strip_past_the_limit_is_a_plain_crop() {
     let mut grown = plain(&mut s, &json!({"x": 0, "y": 0, "width": 1800, "height": 50}), true);
     let before = grown.clone();
     let cov = super::Coverage::crop(Rect::new(0, 0, 1800, 50), 100, 50);
-    assert!(!super::fill_uncovered_within(&mut grown, Some(id), &cov, true, 0).unwrap());
+    assert!(!super::fill_uncovered_within(&mut grown, Some(id), &cov, None, 0).unwrap());
     assert_eq!(grown, before);
 }
