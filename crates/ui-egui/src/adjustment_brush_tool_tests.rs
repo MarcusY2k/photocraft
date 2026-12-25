@@ -121,7 +121,9 @@ fn the_options_bar_shows_its_controls_in_order() {
 
 #[test]
 fn subtract_and_add_swap_the_colours_and_the_paint() {
-    let mut h = bar(app());
+    let mut app = app();
+    stroke(&mut app, 100.0);
+    let mut h = bar(app);
     h.get_by_label("Subtract from mask areas to remove adjustment from areas of the image").click();
     h.run_steps(2);
     let app = h.state();
@@ -132,6 +134,39 @@ fn subtract_and_add_swap_the_colours_and_the_paint() {
     let app = h.state();
     assert!(!app.ui.tool_options.adjustment_brush_subtract);
     assert_eq!((app.session.tools.foreground, app.session.tools.background), ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]));
+}
+
+/// Subtract acts on an existing adjustment layer only: with a pixel layer active the click leaves Add on, and the
+/// first stroke shows the adjustment. Subtract left on from another layer's mask doesn't carry over either.
+#[test]
+fn a_stroke_that_makes_a_layer_adds_whatever_the_mask_mode_was() {
+    const SUBTRACT: &str = "Subtract from mask areas to remove adjustment from areas of the image";
+    let app = app();
+    let pixels = active(&app).id.0;
+    let swatches = (app.session.tools.foreground, app.session.tools.background);
+    let mut h = bar(app);
+    h.get_by_label(SUBTRACT).click();
+    h.run_steps(2);
+    let app = h.state_mut();
+    assert!(!app.ui.tool_options.adjustment_brush_subtract, "Add stays on");
+    assert_eq!((app.session.tools.foreground, app.session.tools.background), swatches);
+    stroke(app, 100.0);
+    assert!(mask_at(app, 100, 100) > 0.98 && mask_at(app, 100, 10) == 0.0);
+    assert_eq!((app.session.tools.foreground, app.session.tools.background), ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]));
+
+    h.run_steps(2);
+    h.get_by_label(SUBTRACT).click();
+    h.run_steps(2);
+    let app = h.state_mut();
+    stroke(app, 100.0);
+    assert!(mask_at(app, 100, 100) < 0.02, "Subtract paints the existing mask black");
+    app.run("layer.select", json!({"layer": pixels})).unwrap();
+    app.sync_views();
+    let n = layers(app);
+    stroke(app, 100.0);
+    assert_eq!(layers(app), n + 1, "{}", app.ui.status);
+    assert!(mask_at(app, 100, 100) > 0.98, "the next new layer is painted white");
+    assert!(!app.ui.tool_options.adjustment_brush_subtract);
 }
 
 #[test]
@@ -171,6 +206,36 @@ fn a_hidden_locked_or_group_layer_does_not_refuse_the_stroke() {
         assert_eq!(layers(&app), n + 1, "{setup}: {}", app.ui.status);
         assert!(matches!(active(&app).content, LayerContent::Adjustment(_)), "{setup}");
     }
+}
+
+/// #31672: with a hidden adjustment layer of the dropdown's kind active the press is refused with an alert, by a stroke
+/// and by "Choose an object", and its mask and the history stay.
+#[test]
+fn a_hidden_adjustment_layer_of_the_same_kind_refuses_the_press() {
+    let mut app = app();
+    stroke(&mut app, 100.0);
+    let id = active(&app).id.0;
+    app.run("layer.setProps", json!({"layer": id, "visible": false})).unwrap();
+    let before = (layers(&app), steps(&app), mask_at(&app, 100, 30));
+    for choose in [false, true] {
+        app.ui.tool_options.adjustment_brush_choose_object = choose;
+        stroke(&mut app, 30.0);
+        assert_eq!(alerts(&app), ["Could not use the adjustment brush because the target layer is hidden."], "choose {choose}");
+        assert_eq!((layers(&app), steps(&app), mask_at(&app, 100, 30)), before, "choose {choose}");
+        let alert = app.framework.dialogs.open_dialogs().first().map(|d| d.id).unwrap();
+        let ctx = app.ctx().clone();
+        crate::dialogs::confirm(&mut app, &ctx, alert).unwrap();
+    }
+    // The ⌥-click of "Choose an object" only samples a colour.
+    tool_event(&mut app, ToolEvent::Down { x: 100.0, y: 30.0, pressure: 1.0 }, Modifiers::ALT);
+    tool_event(&mut app, ToolEvent::Up { x: 100.0, y: 30.0 }, Modifiers::ALT);
+    assert!(alerts(&app).is_empty(), "{:?}", alerts(&app));
+    assert_eq!(steps(&app), before.1);
+
+    app.ui.tool_options.adjustment_brush_choose_object = false;
+    app.run("layer.setProps", json!({"layer": id, "visible": true})).unwrap();
+    stroke(&mut app, 30.0);
+    assert!(mask_at(&app, 100, 30) > 0.98, "shown again, it paints");
 }
 
 #[test]
@@ -220,6 +285,25 @@ fn selecting_a_maskless_brightness_contrast_layer_keeps_the_chosen_adjustment() 
     assert!(active(&app).mask.is_none());
     crate::adjustment_brush::follow_active_layer(&mut app);
     assert_eq!(crate::adjustment_brush::kind(&app), "curves");
+}
+
+/// A stroke on an adjustment layer without a mask changes nothing and says why (#31669); with another kind
+/// picked it makes that layer above.
+#[test]
+fn a_stroke_on_a_maskless_adjustment_layer_changes_nothing_and_says_why() {
+    let mut app = app();
+    app.run("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+    app.run("layer.layerMask.delete", json!({})).unwrap();
+    app.sync_views();
+    let before = (layers(&app), steps(&app), active(&app).id);
+    stroke(&mut app, 100.0);
+    assert_eq!(crate::adjustment_brush::kind(&app), "invert");
+    assert_eq!((layers(&app), steps(&app), active(&app).id), before);
+    assert!(app.ui.status_error && app.ui.status.contains("no layer mask"), "{}", app.ui.status);
+
+    app.ui.tool_options.adjustment_brush_kind = "levels".into();
+    stroke(&mut app, 100.0);
+    assert_eq!((layers(&app), active(&app).name.as_str()), (before.0 + 1, "Levels 1"));
 }
 
 /// The brush paints Grain (#25442), so selecting a Grain layer picks it.
