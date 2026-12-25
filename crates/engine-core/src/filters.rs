@@ -241,6 +241,11 @@ pub(crate) fn apply_filter_to_surface_in(
     if let Some(kind) = id.strip_prefix("image.adjustments.") {
         return crate::adjust_cmds::adjust_as_filter(kind, params, surf, None);
     }
+    // Levels saved with Auto (from a PSD): measured again on what the filter gets, with the clip of the Image menu's
+    // commands. A channel whose clipped range is empty stays as it is; those commands stretch at least one level.
+    if let Some(kind) = auto_levels_kind(id) {
+        return auto_levels(kind, surf, bounds, &ctl).map(Some);
+    }
     // WebAssembly plug-in smart filters (plugin_cmds).
     if id == crate::plugin_cmds::RUN {
         return Ok(crate::plugin_cmds::apply_to_surface(id, params, surf, selection, canvas));
@@ -263,6 +268,32 @@ pub(crate) fn apply_filter_to_surface_in(
         distort_frame(id, bounds, content, sel_bounds.is_some_and(|b| !b.is_empty()))
     };
     algo::try_apply_in_with(surf, &fp, area, frame, selection, canvas.union(&content), &ctl).map(Some).map_err(filter_error)
+}
+
+/// The analysis of an Image menu Auto command a Levels smart filter can hold (#28028).
+fn auto_levels_kind(id: &str) -> Option<algo::tone::auto_levels::Kind> {
+    use algo::tone::auto_levels::Kind;
+    match id {
+        "image.autoTone" => Some(Kind::Tone),
+        "image.autoContrast" => Some(Kind::Contrast),
+        _ => None,
+    }
+}
+
+/// `surf` with the Levels that `kind` finds for its pixels inside `bounds`.
+fn auto_levels(kind: algo::tone::auto_levels::Kind, surf: &Surface, bounds: Rect, ctl: &photocraft_raster::Interrupt<'_>) -> Result<Surface> {
+    use algo::tone::auto_levels::{Error, analyze};
+    use photocraft_doc::adjust::LevelsChannel;
+    let rows = analyze(surf, bounds, kind, ctl).map_err(|e| match e {
+        Error::Cancelled => EngineError::Cancelled,
+        e => EngineError::Other(e.to_string()),
+    })?;
+    let per_channel = rows.map(|[in_black, in_white, gamma]| LevelsChannel { in_black, in_white, gamma, ..LevelsChannel::default() });
+    let levels =
+        photocraft_doc::Adjustment::Levels { master: LevelsChannel::default(), per_channel, space: Default::default(), black: LevelsChannel::default() };
+    let mut out = surf.clone();
+    crate::pixels::adjust_surface(&mut out, &levels, None, surf.format().mode).map_err(EngineError::Other)?;
+    Ok(out)
 }
 
 /// Average uses the layer's pixel rectangle inside the canvas or selection. The implicit
@@ -611,7 +642,15 @@ pub(crate) fn run_filter(s: &mut Session, id: &str, p: &Value) -> Result<Value> 
                 let before = surf.clone();
                 // Displace frames the layer's pixels past the canvas here too, as on all channels.
                 let frame = distort_frame(&id, bounds, content, sel_bounds.is_some_and(|b| !b.is_empty()));
-                *surf = filter(surf, &fp, area, frame, selection.as_ref(), extent)?;
+                // Monochromatic noise in Lab goes into L alone. Without L among the targets it goes into
+                // the targeted a or b, as in a mode that has no lightness channel (#27284).
+                let lab = surf.format().mode == photocraft_color::ColorMode::Lab;
+                if lab && !colors.contains(0) && matches!(fp, FilterParams::AddNoise { monochromatic: true, .. }) {
+                    let noisy = filter(&with_mode(surf, photocraft_color::ColorMode::Rgb), &fp, area, frame, selection.as_ref(), extent)?;
+                    *surf = with_mode(&noisy, photocraft_color::ColorMode::Lab);
+                } else {
+                    *surf = filter(surf, &fp, area, frame, selection.as_ref(), extent)?;
+                }
                 crate::color_channels::restrict_surface_in(&before, surf, colors, extent)?;
                 return Ok(fp);
             }
@@ -630,6 +669,15 @@ pub(crate) fn run_filter(s: &mut Session, id: &str, p: &Value) -> Result<Value> 
         },
         move |fp| json!({ "layer": layer_id, "filter": serde_json::to_value(&fp).unwrap_or(Value::Null) }),
     )
+}
+
+/// The samples of `surf` as they are, under another colour mode with as many channels. Nothing is
+/// converted and the tiles are shared.
+fn with_mode(surf: &photocraft_raster::Surface, mode: photocraft_color::ColorMode) -> photocraft_raster::Surface {
+    let format = photocraft_color::PixelFormat { mode, ..surf.format() };
+    let mut out = photocraft_raster::Surface::with_default(format, &surf.default_pixel());
+    out.put_tiles(surf.tiles().map(|(at, tile)| (*at, tile.clone())));
+    out
 }
 
 /// Lock transparency: put the layer's alpha back after a filter, in the tiles it changed.
@@ -773,8 +821,13 @@ pub fn specs() -> Vec<CommandSpec> {
             shortcut: Some("Cmd+Alt+F"),
             params: "{}",
             enabled: |s| {
+                // RAW Develop refuses more document modes than the other filters do. The mode comes first:
+                // a Type layer's reason offers to rasterize it, for a filter that would then refuse.
+                if last_filter(s).is_some_and(|(id, _)| id == crate::lens_cmds::RAW) {
+                    crate::lens_cmds::raw_mode(s)?;
+                }
                 has_filterable_layer(s)?;
-                last_filter(s).map(|_| ()).ok_or_else(|| "no filter applied yet".into())
+                last_filter(s).map(drop).ok_or_else(|| "no filter applied yet".into())
             },
             run: |s, p| {
                 let (id, mut params) = last_filter(s).ok_or_else(|| EngineError::Other("no filter applied yet".into()))?;
@@ -798,7 +851,14 @@ pub fn specs() -> Vec<CommandSpec> {
 /// such as the Filter Gallery record the layer they ran on, and Last Filter applies to the
 /// current layer, as in Photoshop (#1270).
 pub fn last_filter(s: &Session) -> Option<(String, Value)> {
-    let (id, mut params) = s.journal.iter().rev().find(|(id, _)| params_for(id, &Value::Null).is_some() && id.starts_with("filter.")).cloned()?;
+    // RAW Develop has no `FilterParams`; Last Filter runs its own command (see `repeat_last_filter`).
+    let repeats = |id: &str, p: &Value| {
+        if id == crate::lens_cmds::RAW {
+            return p.get(crate::lens_cmds::OPEN_DEVELOP).is_none();
+        }
+        params_for(id, &Value::Null).is_some() && id.starts_with("filter.")
+    };
+    let (id, mut params) = s.journal.iter().rev().find(|(id, p)| repeats(id, p)).cloned()?;
     if let Value::Object(m) = &mut params {
         m.remove("layer");
         m.remove("target");
@@ -833,3 +893,7 @@ pub(crate) fn repeat_last_filter(s: &Session, id: &str, params: &Value) -> Optio
 mod crystallize_empty_layer_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "filters_last_raw_develop_tests.rs"]
+mod last_raw_develop_tests;

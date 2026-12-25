@@ -72,6 +72,7 @@ const GENERAL_KEY_ORDER: &[&str] = &[
     "colorPicker",
     "imageInterpolation",
     "autoShowHomeScreen",
+    "useLegacyNewDocumentInterface",
     "skipTransformWhenPlacing",
     "useLegacyFreeTransform",
     "beepWhenDone",
@@ -82,8 +83,9 @@ const GENERAL_KEY_ORDER: &[&str] = &[
 
 /// The Options box of General (#25918): its left column, then its right one, with the reference application's labels.
 /// Settings PhotoCraft lacks leave their slot out.
-const GENERAL_OPTIONS_LEFT: [(&str, &str); 3] = [
+const GENERAL_OPTIONS_LEFT: [(&str, &str); 4] = [
     ("autoShowHomeScreen", "Auto show the Home Screen"),
+    ("useLegacyNewDocumentInterface", "Use Legacy “New Document” Interface"),
     ("skipTransformWhenPlacing", "Skip Transform when Placing"),
     ("useLegacyFreeTransform", "Use Legacy Free Transform"),
 ];
@@ -486,7 +488,28 @@ fn labelled_choices<'a>(path: &str, options: &[&'a str]) -> Vec<(&'a str, String
     if path == "general.colorPicker" {
         labelled.sort_by_key(|(id, _)| *id != "system");
     }
+    if path == "general.imageInterpolation" {
+        for (id, label) in &mut labelled {
+            if let Some(hinted) = interpolation_label(id) {
+                *label = hinted.into();
+            }
+        }
+    }
     labelled
+}
+
+/// General › Image Interpolation's entries with the reference application's hints (#25919). Kept apart from
+/// [`choice_label`], whose ids other settings share (RAW Defaults has a `bilinear` too).
+fn interpolation_label(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "nearestNeighbor" => "Nearest Neighbor (preserve hard edges)",
+        "bilinear" => "Bilinear",
+        "bicubic" => "Bicubic (best for smooth gradients)",
+        "bicubicSmoother" => "Bicubic Smoother (best for enlargement)",
+        "bicubicSharper" => "Bicubic Sharper (best for reduction)",
+        "bicubicAutomatic" => "Bicubic Automatic",
+        _ => return None,
+    })
 }
 
 /// Where and when setting `path` applies: hidden until implemented, Linux only, shown on Windows only (the system
@@ -642,6 +665,13 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     tweak(&mut rules, TYPE_ENGINE_NOTE, |r| r.label("Text Engine").group("Text Engine").custom_rows());
     page_tooltips(&mut rules);
 
+    // Preferences › History Log (#25940): one group the app draws whole, titled by the History Log check box, with the
+    // destination radios, Choose… and the path, and Edit Log Items inside it.
+    use super::custom_rows::{HISTORY_LOG_DESTINATION, HISTORY_LOG_DETAIL, HISTORY_LOG_ENABLED, HISTORY_LOG_FILE};
+    tweak(&mut rules, HISTORY_LOG_ENABLED, |r| r.label("History Log").custom_rows());
+    for key in [HISTORY_LOG_DESTINATION, HISTORY_LOG_FILE, HISTORY_LOG_DETAIL] {
+        tweak(&mut rules, key, |r| r.hidden());
+    }
     // Rows the app draws itself (`PrefsCustom`).
     for path in ["tools.pressureCurve", "scratchDisks.disks", "fileHandling.recentFiles", "type.favoriteFonts"] {
         tweak(&mut rules, path, |r| r.custom());
@@ -994,7 +1024,7 @@ fn page_tooltips(rules: &mut BTreeMap<String, SettingRule>) {
 }
 
 /// The English hover text of the Interface rows the window draws, by key (#25954).
-const INTERFACE_HELP: [(&str, &str); 17] = [
+const INTERFACE_HELP: [(&str, &str); 18] = [
     ("canvasColor", "The colour around the document in the standard screen mode."),
     ("canvasCustomColor", "The colour Custom uses for the area around the document."),
     ("canvasBorder", "How the edge of the document is marked against the area around it."),
@@ -1006,6 +1036,7 @@ const INTERFACE_HELP: [(&str, &str); 17] = [
     ("showChannelsInColor", "Shows each colour channel in its own colour in the Channels panel instead of in grey."),
     ("dynamicColorSliders", "Colour sliders preview the colours each position would give."),
     ("showMenuColors", "Shows the colours given to menu items with Edit › Menus."),
+    ("simplifiedLayerMenus", "Shortens the Layers panel's menus for a pixel layer; off, they list every entry."),
     ("clipThumbnailsToLayerBounds", "Layer thumbnails frame the layer's own pixels instead of the whole canvas."),
     ("showBoundingBoxWhenDraggingLayer", "While dragging a layer with the Move tool, shows only its outline until you let go."),
     ("systemTitleBar", "Uses the system's title bar and window buttons instead of PhotoCraft's own."),
@@ -1101,6 +1132,7 @@ fn label_override(key: &str) -> Option<&'static str> {
         "disableBrushOpacityOnHud" => "Disable brush opacity based on HUD vertical movement",
         // Interface › Options, the name the Menus tab's hint points to (#25065).
         "showMenuColors" => "Show Menu Colors",
+        "simplifiedLayerMenus" => "Show Simplified Right Click And Flyout Menus",
         "bundleNudges" => "Bundle Arrow-Key Nudges",
         "springLoadedToolShortcuts" => "Spring-loaded Tool Shortcuts",
         "nudgeBundlePauseMs" => "Nudge Bundle Pause (ms)",
@@ -1228,6 +1260,9 @@ mod general_page_tests;
 #[cfg(test)]
 #[path = "../color_picker_choice_tests.rs"]
 mod color_picker_choice_tests;
+#[cfg(test)]
+#[path = "../image_interpolation_labels_tests.rs"]
+mod image_interpolation_labels_tests;
 #[cfg(test)]
 #[path = "../raw_defaults_labels_tests.rs"]
 mod raw_defaults_labels_tests;

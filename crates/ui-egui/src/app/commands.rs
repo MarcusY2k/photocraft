@@ -66,6 +66,10 @@ impl PhotocraftApp {
             let next = photocraft_engine::brush_key_cmds::hardness_step(self.session.tools.brush.hardness, id == "tools.increaseBrushHardness");
             return self.run_command_typed("tools.setBrush", json!({"hardness": next}));
         }
+        // Under a filter that deselects what it hides, the layer steps go to the listed rows (#27780).
+        if let Some(result) = crate::layer_filter_ui::nav::intercept(self, id, &params) {
+            return result;
+        }
         if let Some(result) = crate::delete_group_alert::intercept(self, id, &params) {
             return result.map_err(EngineError::Other);
         }
@@ -91,7 +95,9 @@ impl PhotocraftApp {
         let extension = (id == "image.canvasSize").then(|| crate::sizing::canvas_extension_of_params(&params));
         let journal_from = self.session.journal.len();
         let adjustment_notice = self.adjustment_warning_label(id, &params);
+        let selected = crate::layer_filter_ui::settle::before_command(self, id, &params);
         let result = self.run_command_typed_with_target(id, params, target);
+        crate::layer_filter_ui::settle::after_command(self, selected, result.is_ok());
         // A run from an action, a script or the control channel updates the dialog it skipped (#14209).
         if result.is_ok() {
             crate::filter_dialog::remember_runs(self, journal_from);
@@ -545,6 +551,7 @@ impl PhotocraftApp {
             None
         };
         let before_paste = self.active_layer_before_paste(id);
+        let before_activation = (id == "document.activate").then(|| crate::view_cmds::BeforeActivation::capture(self));
         let r = if id == "actions.play" {
             actions::play(self, &params)
         } else if photocraft_engine::actions_cmds::shell_view_command(id) {
@@ -572,6 +579,9 @@ impl PhotocraftApp {
                     self.ui.status_error = false;
                 }
                 self.sync_views();
+                if let Some(before) = &before_activation {
+                    crate::view_cmds::limit_activated_tab(self, before);
+                }
                 self.tell_side_results(id, reply);
             }
             Err(error) => {
@@ -887,8 +897,9 @@ impl PhotocraftApp {
         {
             self.ui.tool_options.crop.fill = craft::draw::ui::crop::CropFill::Background;
         }
-        // So does Content-Aware Fill once a layer that can't use it is active (a smart object, a type layer, the
-        // Background among other layers); it stays on the default after a pixel layer is active again (#17687).
+        // So does Content-Aware Fill once the layer selection can't use it (a smart object, a type layer, the Background
+        // among other layers, several layers or none, #28492); it stays on the default after a pixel layer is active
+        // again (#17687).
         if self.ui.tool_options.crop.fill == craft::draw::ui::crop::CropFill::ContentAware && crate::crop_ui::content_aware_fill_greyed(self) {
             self.ui.tool_options.crop.fill = craft::draw::ui::crop::CropFill::Background;
         }
@@ -981,6 +992,7 @@ impl PhotocraftApp {
         self.canvases.retain(|(doc, _), _| ids.contains(doc));
         self.raster_logs.retain(|(doc, _), _| ids.contains(doc));
         self.navigator_textures.retain(|doc, _| ids.contains(doc));
+        canvas::crop_past_canvas::drop_stale(self);
         // Closing a document cancels its page work; its GPU pages go with `retain_gpu_documents`.
         self.streams.retain(|doc, _| ids.contains(doc));
         // A parameter dialog holds a target in a document that has left the session: it closes with it.
@@ -1033,9 +1045,10 @@ fn loaded_type_styles_status(reply: &Value) -> String {
 }
 
 /// The status line of a failed command run: the refusal in the interface language (see [`translated_refusal`], which
-/// leaves out the engine's wrapper), and any other error as the engine gave it.
+/// leaves out the engine's wrapper), and any other error as the engine gave it, but for the wrapper of a Revert
+/// refusal: a file found missing when Revert runs gives its reason alone (#30124).
 pub(crate) fn refusal_status(error: &str) -> String {
-    translated_refusal(error).unwrap_or_else(|| error.to_string())
+    translated_refusal(error).unwrap_or_else(|| error.replacen("command `file.revert` is not available right now: ", "", 1))
 }
 
 /// `before` (the text ahead of a refusal) without the engine's "command `id` is not available right now: " wrapper
