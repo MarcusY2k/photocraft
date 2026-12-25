@@ -31,6 +31,7 @@ const ENTRIES: [&str; 12] = [DELETE, DELETE_HIDDEN, BLENDING, ARTBOARD, FRAME, C
 /// A Background, a hidden layer "Hidden", and the painted layer "Red" with a Drop Shadow, which is active.
 fn app() -> Box<PhotocraftApp> {
     let mut app = PhotocraftApp::new(Session::new(), crate::Services::default());
+    crate::layers_panel_nodes::full_layer_menus(&mut app);
     app.run("file.new", json!({"width": 64, "height": 48, "background": "white"})).unwrap();
     crate::layers_panel_nodes::painted_layer(&mut app, "Hidden");
     app.run("layer.hideLayers", json!({})).unwrap();
