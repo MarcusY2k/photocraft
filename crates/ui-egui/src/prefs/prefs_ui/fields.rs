@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use craft::ui::patterns::preferences::SettingRule;
+use craft::ui::runtime::env::Word;
 use photocraft_engine::prefs::{self, SECTIONS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -71,7 +72,9 @@ impl Serialize for GeneralPage {
 const GENERAL_KEY_ORDER: &[&str] = &[
     "colorPicker",
     "imageInterpolation",
+    "autoUpdateOpenDocuments",
     "autoShowHomeScreen",
+    "useLegacyNewDocumentInterface",
     "skipTransformWhenPlacing",
     "useLegacyFreeTransform",
     "beepWhenDone",
@@ -82,8 +85,10 @@ const GENERAL_KEY_ORDER: &[&str] = &[
 
 /// The Options box of General (#25918): its left column, then its right one, with the reference application's labels.
 /// Settings PhotoCraft lacks leave their slot out.
-const GENERAL_OPTIONS_LEFT: [(&str, &str); 3] = [
+const GENERAL_OPTIONS_LEFT: [(&str, &str); 5] = [
+    ("autoUpdateOpenDocuments", "Auto-Update Open File-based Documents"),
     ("autoShowHomeScreen", "Auto show the Home Screen"),
+    ("useLegacyNewDocumentInterface", "Use Legacy “New Document” Interface"),
     ("skipTransformWhenPlacing", "Skip Transform when Placing"),
     ("useLegacyFreeTransform", "Use Legacy Free Transform"),
 ];
@@ -486,7 +491,28 @@ fn labelled_choices<'a>(path: &str, options: &[&'a str]) -> Vec<(&'a str, String
     if path == "general.colorPicker" {
         labelled.sort_by_key(|(id, _)| *id != "system");
     }
+    if path == "general.imageInterpolation" {
+        for (id, label) in &mut labelled {
+            if let Some(hinted) = interpolation_label(id) {
+                *label = hinted.into();
+            }
+        }
+    }
     labelled
+}
+
+/// General › Image Interpolation's entries with the reference application's hints (#25919). Kept apart from
+/// [`choice_label`], whose ids other settings share (RAW Defaults has a `bilinear` too).
+fn interpolation_label(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "nearestNeighbor" => "Nearest Neighbor (preserve hard edges)",
+        "bilinear" => "Bilinear",
+        "bicubic" => "Bicubic (best for smooth gradients)",
+        "bicubicSmoother" => "Bicubic Smoother (best for enlargement)",
+        "bicubicSharper" => "Bicubic Sharper (best for reduction)",
+        "bicubicAutomatic" => "Bicubic Automatic",
+        _ => return None,
+    })
 }
 
 /// Where and when setting `path` applies: hidden until implemented, Linux only, shown on Windows only (the system
@@ -638,12 +664,22 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
         r.label("Check Spelling as You Type").help("Underlines misspelled words while you edit a type layer, without changing the image").group("Spelling")
     });
     plugins_page(&mut rules);
+    workspace_page(&mut rules);
     enhanced_controls_page(&mut rules);
     tweak(&mut rules, TYPE_ENGINE_NOTE, |r| r.label("Text Engine").group("Text Engine").custom_rows());
     page_tooltips(&mut rules);
 
+    // Preferences › History Log (#25940): one group the app draws whole, titled by the History Log check box, with the
+    // destination radios, Choose… and the path, and Edit Log Items inside it.
+    use super::custom_rows::{HISTORY_LOG_DESTINATION, HISTORY_LOG_DETAIL, HISTORY_LOG_ENABLED, HISTORY_LOG_FILE};
+    tweak(&mut rules, HISTORY_LOG_ENABLED, |r| r.label("History Log").custom_rows());
+    for key in [HISTORY_LOG_DESTINATION, HISTORY_LOG_FILE, HISTORY_LOG_DETAIL] {
+        tweak(&mut rules, key, |r| r.hidden());
+    }
     // Rows the app draws itself (`PrefsCustom`).
-    for path in ["tools.pressureCurve", "scratchDisks.disks", "fileHandling.recentFiles", "type.favoriteFonts"] {
+    tweak(&mut rules, "scratchDisks.disks", |r| r.group("Scratch Disks").custom_rows());
+    tweak(&mut rules, "scratchDisks.sizeLimitMb", |r| r.group("Scratch Disks"));
+    for path in ["tools.pressureCurve", "fileHandling.recentFiles", "type.favoriteFonts"] {
         tweak(&mut rules, path, |r| r.custom());
     }
     transparency_gamut_page(&mut rules);
@@ -659,9 +695,7 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     for path in ["guidesGridAndSlices.gridlineEvery", "guidesGridAndSlices.subdivisions"] {
         tweak(&mut rules, path, |r| r.custom());
     }
-    for path in ["unitsAndRulers.columnWidth", "unitsAndRulers.gutter", "unitsAndRulers.printResolution", "unitsAndRulers.screenResolution"] {
-        tweak(&mut rules, path, |r| r.custom());
-    }
+    units_rulers_page(&mut rules);
     tweak(&mut rules, "guidesGridAndSlices.gridUnit", |r| r.custom_rows());
     // Hover layer bounds (#18994): all three rows draw themselves - Line Color is a colour dropdown
     // with Custom… and a swatch, Panel Color the same dropdown without them, and width an editable
@@ -698,6 +732,10 @@ pub(super) fn rules(ctx: &egui::Context) -> Vec<SettingRule> {
     for path in ["interface.showTooltips", "tools.showTooltips"] {
         tweak(&mut rules, path, |r| r.keep_on_reset());
     }
+
+    tweak(&mut rules, "export.useLegacyExportAs", |r| {
+        r.group("Options").label("Use legacy “Export As”").help("Use compact export controls. Quick Export settings and files are unchanged.")
+    });
 
     // JPEG, PNG and WebP have independent settings; unrelated format controls stay out of view.
     tweak(&mut rules, "export.pngSmallerFile", |r| r.shown_when("export.quickExportFormat", "png"));
@@ -764,6 +802,13 @@ fn general_page(rules: &mut BTreeMap<String, SettingRule>) {
     for (key, label) in GENERAL_OPTIONS_RIGHT {
         tweak(rules, &format!("general.{key}"), |r| r.label(label).group(GENERAL_OPTIONS_GROUP).second_column());
     }
+    tweak(rules, "general.autoUpdateOpenDocuments", |r| {
+        r.help("An open document whose file another program changed is read again by itself. One with unsaved changes asks first.")
+    });
+    // The web build has no files to watch (#25927).
+    if cfg!(target_arch = "wasm32") {
+        tweak(rules, "general.autoUpdateOpenDocuments", |r| r.hidden());
+    }
     tweak(rules, RESET_WARNING_DIALOGS_ROW, |r| r.untitled_group("below options"));
     tweak(rules, "general.automaticallyCheckUpdates", |r| r.untitled_group("below options"));
     for (shown, stored, label) in TOOLS_ZOOM_ROWS {
@@ -781,6 +826,24 @@ fn plugins_page(rules: &mut BTreeMap<String, SettingRule>) {
     for key in ["plugIns.useAdditionalPluginsFolder", "plugIns.additionalPluginsFolder"] {
         tweak(rules, key, |r| r.group(PLUGINS_FOLDERS_GROUP));
     }
+}
+
+/// Preferences › Workspace (#26014): the panel and tab settings in Options, the narrow options bar in More Options, as in
+/// the reference application, and PhotoCraft's own Remember workspace changes untitled below both. Groups show in the
+/// order of their first row, so `prefs::Workspace` lists its fields in this order. Each renamed row keeps its old label
+/// as a search word: Search matches one run of text, and "Auto collapse icon panels" is not inside the new label.
+fn workspace_page(rules: &mut BTreeMap<String, SettingRule>) {
+    for (key, old_label, group) in [
+        ("autoCollapseIconPanels", "Auto collapse icon panels", "Options"),
+        ("autoShowHiddenPanels", "Auto show hidden panels", "Options"),
+        ("openDocumentsAsTabs", "Open documents as tabs", "Options"),
+        ("enableFloatingDocumentWindowDocking", "Enable floating document window docking", "Options"),
+        ("largeTabs", "Large tabs", "Options"),
+        ("enableNarrowOptionsBar", "Enable narrow options bar", "More Options"),
+    ] {
+        tweak(rules, &format!("workspace.{key}"), |r| r.group(group).search_words([Word::plain(old_label)]));
+    }
+    tweak(rules, "workspace.rememberWorkspaceChanges", |r| r.untitled_group("below more options"));
 }
 
 /// Preferences › Enhanced Controls (#25897): the Haptic Response box with its requirement line and check box, then
@@ -808,6 +871,24 @@ fn transparency_gamut_page(rules: &mut BTreeMap<String, SettingRule>) {
     }
     tweak(rules, GAMUT_COLOR, |r| r.label("Color:").group("Gamut Warning").custom());
     tweak(rules, GAMUT_OPACITY, |r| r.label("Opacity:").group("Gamut Warning").custom());
+}
+
+/// Preferences › Units & Rulers (#26003): the reference application's four groups and labels, which
+/// `dialogs::PageColumns` sets in two columns. The rows the app draws carry their hover text in `custom_rows.rs`.
+fn units_rulers_page(rules: &mut BTreeMap<String, SettingRule>) {
+    use super::custom_rows::{COLUMN_WIDTH, COLUMN_WIDTH_UNIT, GUTTER, GUTTER_UNIT, POINT_SIZE, PRINT_RESOLUTION, SCREEN_RESOLUTION};
+    const RESOLUTIONS: &str = "New Document Preset Resolutions";
+    tweak(rules, "unitsAndRulers.rulers", |r| r.label("Rulers:").group("Units"));
+    tweak(rules, "unitsAndRulers.typeUnits", |r| r.label("Type:").help("Units to use for type").group("Units"));
+    tweak(rules, COLUMN_WIDTH, |r| r.label("Width:").group("Column Size").custom());
+    tweak(rules, GUTTER, |r| r.label("Gutter:").group("Column Size").custom());
+    // Each number's row draws its unit beside it (#26005).
+    for unit in [COLUMN_WIDTH_UNIT, GUTTER_UNIT] {
+        tweak(rules, unit, |r| r.hidden());
+    }
+    tweak(rules, PRINT_RESOLUTION, |r| r.label("Print Resolution:").group(RESOLUTIONS).custom());
+    tweak(rules, SCREEN_RESOLUTION, |r| r.label("Screen Resolution:").group(RESOLUTIONS).custom());
+    tweak(rules, POINT_SIZE, |r| r.label("Point/Pica Size").group("Point/Pica Size").custom_rows());
 }
 
 fn tools_page(rules: &mut BTreeMap<String, SettingRule>) {
@@ -978,7 +1059,7 @@ fn page_tooltips(rules: &mut BTreeMap<String, SettingRule>) {
 }
 
 /// The English hover text of the Interface rows the window draws, by key (#25954).
-const INTERFACE_HELP: [(&str, &str); 17] = [
+const INTERFACE_HELP: [(&str, &str); 18] = [
     ("canvasColor", "The colour around the document in the standard screen mode."),
     ("canvasCustomColor", "The colour Custom uses for the area around the document."),
     ("canvasBorder", "How the edge of the document is marked against the area around it."),
@@ -990,6 +1071,7 @@ const INTERFACE_HELP: [(&str, &str); 17] = [
     ("showChannelsInColor", "Shows each colour channel in its own colour in the Channels panel instead of in grey."),
     ("dynamicColorSliders", "Colour sliders preview the colours each position would give."),
     ("showMenuColors", "Shows the colours given to menu items with Edit › Menus."),
+    ("simplifiedLayerMenus", "Shortens the Layers panel's menus for a pixel layer; off, they list every entry."),
     ("clipThumbnailsToLayerBounds", "Layer thumbnails frame the layer's own pixels instead of the whole canvas."),
     ("showBoundingBoxWhenDraggingLayer", "While dragging a layer with the Move tool, shows only its outline until you let go."),
     ("systemTitleBar", "Uses the system's title bar and window buttons instead of PhotoCraft's own."),
@@ -1060,6 +1142,13 @@ fn tweak(rules: &mut BTreeMap<String, SettingRule>, key: &str, change: impl FnOn
 fn label_override(key: &str) -> Option<&'static str> {
     Some(match key {
         "appearanceMode" => "Appearance Mode",
+        // Workspace, as the reference application labels its checkboxes (#26014).
+        "autoCollapseIconPanels" => "Auto-Collapse Iconic Panels",
+        "autoShowHiddenPanels" => "Auto-Show Hidden Panels",
+        "openDocumentsAsTabs" => "Open Documents as Tabs",
+        "enableFloatingDocumentWindowDocking" => "Enable Floating Document Window Docking",
+        "largeTabs" => "Large Tabs",
+        "enableNarrowOptionsBar" => "Enable Narrow Options Bar",
         // Interface › Presentation, as the reference application labels the three rows (#25953). The search still
         // finds them by "Language", "font size" and "scale" (the label's words and the key).
         "language" => "UI Language",
@@ -1071,8 +1160,6 @@ fn label_override(key: &str) -> Option<&'static str> {
         "lightTheme" => "Light Theme",
         "automaticallyCheckUpdates" => "Automatically Check for Updates",
         "createNewLayerWhenBrushing" => "Create new layer when brushing",
-        // Units & Rulers › Column Size (in points), as translated for New Guide Layout.
-        "columnWidth" => "Column width",
         // Export › Quick Export Color Space, as the reference application writes it (#13783).
         "convertToSrgb" => "Convert to sRGB",
         // Export › PNG's option, as the reference application labels it (#13785).
@@ -1087,6 +1174,7 @@ fn label_override(key: &str) -> Option<&'static str> {
         "disableBrushOpacityOnHud" => "Disable brush opacity based on HUD vertical movement",
         // Interface › Options, the name the Menus tab's hint points to (#25065).
         "showMenuColors" => "Show Menu Colors",
+        "simplifiedLayerMenus" => "Show Simplified Right Click And Flyout Menus",
         "bundleNudges" => "Bundle Arrow-Key Nudges",
         "springLoadedToolShortcuts" => "Spring-loaded Tool Shortcuts",
         "nudgeBundlePauseMs" => "Nudge Bundle Pause (ms)",
@@ -1214,6 +1302,9 @@ mod general_page_tests;
 #[cfg(test)]
 #[path = "../color_picker_choice_tests.rs"]
 mod color_picker_choice_tests;
+#[cfg(test)]
+#[path = "../image_interpolation_labels_tests.rs"]
+mod image_interpolation_labels_tests;
 #[cfg(test)]
 #[path = "../raw_defaults_labels_tests.rs"]
 mod raw_defaults_labels_tests;

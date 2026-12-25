@@ -60,7 +60,10 @@ fn standard_eyedropper_and_unaffected_tools_keep_their_cursors() {
     window.set_caps_lock(Some(true));
     assert!(matches!(pointer(&mut h, Modifiers::NONE), Cursor::Painted(PaintedCursor::Circle { centre: true, .. })), "Caps Lock alone gives the target");
     other_cursor(&mut h, "precise");
-    assert_eq!(pointer(&mut h, Modifiers::NONE), standard, "Caps Lock still inverts the preference");
+    assert!(
+        matches!(pointer(&mut h, Modifiers::NONE), Cursor::Painted(PaintedCursor::Circle { centre: true, .. })),
+        "Caps Lock leaves the Precise target alone (#28262)"
+    );
     window.set_caps_lock(Some(false));
 
     for tool in [Tool::Move, Tool::Type, Tool::Hand, Tool::Zoom] {
@@ -71,7 +74,10 @@ fn standard_eyedropper_and_unaffected_tools_keep_their_cursors() {
         assert_eq!(pointer(&mut h, Modifiers::NONE), standard, "{tool:?} keeps its cursor");
     }
     h.state_mut().ui.tool = Tool::Brush;
-    assert_eq!(pointer(&mut h, Modifiers::ALT), Cursor::Painted(PaintedCursor::Crosshair), "the Alt stand-in keeps its cursor");
+    assert!(
+        matches!(pointer(&mut h, Modifiers::ALT), Cursor::Painted(PaintedCursor::Circle { centre: true, .. })),
+        "the Alt stand-in shows the Precise target too (#28263)"
+    );
 }
 
 /// #11748: with ⇧ held a click places a colour sampler, so the Eyedropper shows the Color Sampler

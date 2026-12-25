@@ -65,12 +65,12 @@ pub fn gray_target(p: &Value) -> Option<GraySurface> {
 }
 
 /// The target is a spot channel: it stores ink but takes tone, as it reads.
-pub(crate) fn is_spot_target(doc: &Document, p: &Value) -> bool {
+pub fn is_spot_target(doc: &Document, p: &Value) -> bool {
     matches!(target_of(p), Target::Alpha(i) if doc.channels.get(i).is_some_and(|c| c.spot.is_some()))
 }
 
 /// Inverts `r` of a channel surface (ink to tone and back).
-pub(crate) fn invert_region(s: &mut Surface, r: Rect) -> Result<()> {
+pub fn invert_region(s: &mut Surface, r: Rect) -> Result<()> {
     let mut v = crate::allocation::read_region(s, r, "inverting a channel")?;
     v.iter_mut().for_each(|x| *x = 1.0 - *x);
     s.try_write_region(r, &v)?;
@@ -210,6 +210,17 @@ pub(crate) fn mask_target_enabled(s: &Session, id: &str, p: &Value) -> Option<st
     {
         return Some(r);
     }
+    // Selective Color greys some modes, a layer mask, a single colour channel and a hidden pixel
+    // layer (#26545).
+    if id == crate::adjust_cmds::SELECTIVE_COLOR_ID
+        && let Some(r) = crate::adjust_cmds::selective_color_enabled_with(s, p)
+    {
+        return Some(r);
+    }
+    // Auto Tone and Auto Contrast take any mask or channel, Auto Color none (#30420).
+    if let Some(r) = crate::edit_cmds::auto_target_enabled(s, id, p) {
+        return Some(r);
+    }
     match target_of(p) {
         // Photoshop greys these out on a targeted mask or channel, so a target named in the params
         // is refused as one from the Channels panel is (#10457).
@@ -272,10 +283,11 @@ pub fn follows_target(id: &str) -> bool {
 /// every routed command but those that act on the smart object itself while its filter mask is
 /// targeted (Edit › Transform, Apply Image, Convert for Smart Filters, Last Filter, Liquify, the
 /// lens filters and Vanishing Point, which add a smart filter, the render filters that make a new
-/// layer, and Desaturate), so neither the shell nor the engine sends those the filter mask.
+/// layer, Desaturate and the Image menu's Auto items), so neither the shell nor the engine sends those the filter mask.
 pub fn follows_filter_mask(id: &str) -> bool {
     routed(id)
         && !id.starts_with("edit.transform.")
+        && !crate::edit_cmds::is_auto_item(id)
         && !matches!(
             id,
             "image.applyImage"
@@ -346,6 +358,7 @@ pub(crate) fn routed(id: &str) -> bool {
         || matches!(id, "paint.magicEraser" | "paint.backgroundEraser" | "paint.colorReplacement" | "shape.paint" | "path.fill" | "path.stroke" | "edit.clear" | "edit.cut")
         || id.starts_with("image.adjustments.")
         || matches!(id, "edit.fill" | "image.applyImage")
+        || crate::edit_cmds::is_auto_item(id)
         || FILL_KEY_IDS.contains(&id)
         || PAINT_IDS.contains(&id)
         // Pasting into a targeted mask or channel (#1035); Copy takes a targeted mask (#2928).
@@ -388,7 +401,7 @@ pub fn inject_target(s: &Session, id: &str, mut params: Value) -> Value {
     }
     let t = match st.channel_view.target {
         ChannelTarget::Alpha(i) if i < st.doc.channels.len() => json!({ "channel": i }),
-        ChannelTarget::Composite if st.doc.quick_mask.is_some() => json!("quickMask"),
+        ChannelTarget::Composite if st.channel_view.quick_mask_takes_composite(&st.doc) => json!("quickMask"),
         ChannelTarget::LayerMask => json!("mask"),
         ChannelTarget::Color(_) if crate::mask_view_cmds::current(st).is_some_and(|v| v.filter) => {
             if !follows_filter_mask(id) {
@@ -493,6 +506,7 @@ pub fn color_restriction(s: &Session, id: &str, params: &Value) -> Option<crate:
     // second full-layer restore pass after these commands (painting still needs the guard).
     if id.strip_prefix("image.adjustments.").is_some_and(|kind| crate::adjust_params::default_for(kind, ColorMode::Rgb).is_ok())
         || crate::filters::params_for(id, params).is_some()
+        || crate::edit_cmds::is_auto_item(id)
     {
         return None;
     }
@@ -515,6 +529,16 @@ pub fn restrict_to_color(before: &Document, after: &mut Document, id: LayerId, c
 /// does. A channel has no transparency of its own, so the other channels and the layer's alpha
 /// stay; partly selected pixels blend.
 pub(crate) fn clear_color_channel(doc: &mut Document, id: LayerId, k: usize, background: [f32; 4]) -> Result<()> {
+    fill_color_channel(doc, id, k, background, false)
+}
+
+/// [`clear_color_channel`] for Cut: a fully transparent pixel keeps its stored colour, because the
+/// copy Cut makes doesn't hold it.
+pub(crate) fn cut_color_channel(doc: &mut Document, id: LayerId, k: usize, background: [f32; 4]) -> Result<()> {
+    fill_color_channel(doc, id, k, background, true)
+}
+
+fn fill_color_channel(doc: &mut Document, id: LayerId, k: usize, background: [f32; 4], keep_empty: bool) -> Result<()> {
     let canvas = doc.bounds();
     let sel = doc.selection.clone();
     let area = sel.as_ref().map_or(canvas, |m| m.content_bounds().intersect(&canvas));
@@ -532,6 +556,9 @@ pub(crate) fn clear_color_channel(doc: &mut Document, id: LayerId, k: usize, bac
         sel.as_ref().map(|m| crate::allocation::read_region(m, area, "clearing a channel selection").map(|v| (v, m.format().channels().max(1)))).transpose()?;
     let mut px = crate::allocation::read_region(surf, area, "clearing a channel")?;
     for (i, p) in px.chunks_exact_mut(n).enumerate() {
+        if keep_empty && crate::channel_clip::pixel_opacity(p, fmt.alpha) <= 0.0 {
+            continue;
+        }
         let w = cover.as_ref().map_or(1.0, |(m, mk)| m.get(i * mk).copied().unwrap_or(0.0));
         if let Some(c) = p.get_mut(k) {
             *c += (v - *c) * w.clamp(0.0, 1.0);
@@ -553,7 +580,7 @@ pub(crate) fn targeted_channel(s: &Session) -> Option<Value> {
     }
     let t = match st.channel_view.target {
         ChannelTarget::Alpha(i) if i < st.doc.channels.len() => json!({ "channel": i }),
-        ChannelTarget::Composite if st.doc.quick_mask.is_some() => json!("quickMask"),
+        ChannelTarget::Composite if st.channel_view.quick_mask_takes_composite(&st.doc) => json!("quickMask"),
         _ => return None,
     };
     Some(json!({ "target": t }))
@@ -587,7 +614,7 @@ pub(crate) fn filters_target_a_channel(s: &Session) -> bool {
 /// the empty Background still refuses them.
 pub fn edits_channel(s: &Session) -> bool {
     s.active().is_some_and(|st| {
-        st.doc.quick_mask.is_some() && st.channel_view.target == ChannelTarget::Composite
+        st.channel_view.quick_mask_targeted(&st.doc)
             || !st.channel_view.all_inks && matches!(st.channel_view.target, ChannelTarget::Alpha(i) if i < st.doc.channels.len())
     })
 }
@@ -674,6 +701,18 @@ pub(super) fn target_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let selected = if let Some(indices) = colors {
         crate::color_channels::explicit(&json!({"target":{"colors":indices}}), count)?
     } else {
+        // The Quick Mask row shares the composite target; naming it makes it the active one again (#28363).
+        let quick_mask = s
+            .active()
+            .filter(|st| st.doc.quick_mask.is_some())
+            .is_some_and(|st| p.get("channel").and_then(|v| parse_ref(v, &st.doc)) == Some(ChanRef::QuickMask));
+        if quick_mask && !extend {
+            if let Some(st) = s.active_mut() {
+                st.channel_view.activate_quick_mask();
+            }
+            target(s, ChannelTarget::Composite);
+            return Ok(list(s));
+        }
         let t = parse_target(s, p, "channel.target")?;
         if extend {
             let ChannelTarget::Color(k) = t else { return Err(bad("channel.target", "only colour channels can be selected together")) };

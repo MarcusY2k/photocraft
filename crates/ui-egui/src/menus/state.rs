@@ -9,6 +9,10 @@ use super::{DOCUMENT_ITEM, PhotocraftApp, Value};
 #[cfg(test)]
 #[path = "paste_enabled_by_clipboard_tests.rs"]
 mod paste_enabled_by_clipboard_tests;
+
+#[cfg(test)]
+#[path = "close_others_enabled_tests.rs"]
+mod close_others_enabled_tests;
 #[cfg(test)]
 #[path = "type_load_default_styles_tests.rs"]
 mod type_load_default_styles_tests;
@@ -240,6 +244,11 @@ pub(crate) fn is_enabled_after_transform(app: &PhotocraftApp, id: &str) -> bool 
     if let Some(on) = leading_rule(app, id) {
         return on;
     }
+    // Close Others has something to close only with more than one document open, as in the reference (#29985).
+    // The engine's own check, which recorded and automated steps go through, stays as it is.
+    if id == "file.closeOthers" && app.session.documents().len() < 2 {
+        return false;
+    }
     // Draft Pen points can be undone even when the document has no History entries; Redo would
     // put a finished Pen path back beside its own edited draft. Step Backward/Forward alike.
     if let Some(on) = crate::vector_ui::pen_history_enabled(app, id) {
@@ -273,9 +282,8 @@ pub(crate) fn is_enabled_after_transform(app: &PhotocraftApp, id: &str) -> bool 
     if crate::view_cmds::needs_document(id) {
         return app.session.active().is_some();
     }
-    // Liquify and Camera Raw take an adjustment layer's mask in the engine, but their dialogs
-    // preview the layer's pixels and can't open there yet (#10457).
-    if matches!(id, photocraft_engine::distort_cmds::LIQUIFY | photocraft_engine::lens_cmds::RAW) && crate::distort_ui::dialog_can_open(app, id).is_err() {
+    // The full-window preview needs a readable source, which can be a mask on a layer without pixels.
+    if matches!(id, photocraft_engine::distort_cmds::LIQUIFY | photocraft_engine::lens_cmds::RAW) && crate::distort_ui::dialog_source(app, id).is_err() {
         return false;
     }
     // Grid, Guides and Show Extras Options… are not `view_cmds::handles` ids (#18528).
@@ -579,6 +587,12 @@ pub(crate) fn reveal_label() -> &'static str {
     } else {
         "Show in Folder"
     }
+}
+
+/// Window › Workspace's reset entry for the built-in workspace with the English `name`: the switcher's text around the
+/// name, both translated, not the command id's Reset Workspace (#27190).
+pub(super) fn translated_reset_label(lang: crate::i18n::Lang, name: &str) -> String {
+    crate::i18n::tr(lang, "Reset {}").replacen("{}", crate::i18n::tr(lang, name), 1)
 }
 
 /// Translate the fixed command label and substitute the currently configured export format.

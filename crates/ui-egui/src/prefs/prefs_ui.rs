@@ -83,7 +83,7 @@ pub use appearance::{active_pasteboard_slot, canvas_style, pasteboard_color, pas
 pub(crate) use appearance::{cycle_appearance, interface_zoom, show_selected_theme, step_brightness, sync_appearance, theme_submenu};
 #[cfg(test)]
 pub(crate) use customize_toolbar::CustomizeToolbarDialog;
-pub(crate) use customize_toolbar::{open as open_customize_toolbar, take as take_customize_toolbar};
+pub(crate) use customize_toolbar::{live_show as customize_toolbar_live_show, open as open_customize_toolbar, take as take_customize_toolbar};
 // The Hover layer bounds rows (#18994) are driven from their own test module.
 #[cfg(test)]
 pub(crate) use custom_rows::{HOVER_WIDTH_PRESETS, hover_color_entries};
@@ -110,6 +110,8 @@ mod cursors_tooltips_tests;
 mod menus_panel_menus_tests;
 #[cfg(test)]
 mod menus_search_tests;
+#[cfg(test)]
+mod menus_tab_tests;
 #[cfg(test)]
 mod menus_tree_tests;
 #[cfg(test)]
@@ -160,6 +162,9 @@ mod grid_unit_conversion_tests;
 mod presentation_labels_tests;
 
 #[cfg(test)]
+mod workspace_page_tests;
+
+#[cfg(test)]
 mod prev_next_search_tests;
 
 #[cfg(test)]
@@ -175,5 +180,9 @@ mod search_suggestion_keys_tests;
 #[cfg(test)]
 mod large_tabs_preview_tests;
 
+#[cfg(test)]
+mod units_rulers_column_units_tests;
+#[cfg(test)]
+mod units_rulers_layout_tests;
 #[cfg(test)]
 mod units_rulers_ranges_ui_tests;

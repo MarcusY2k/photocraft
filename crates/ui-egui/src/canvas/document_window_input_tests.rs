@@ -91,6 +91,7 @@ impl Desktop {
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let mut h = Harness::builder().with_size(MAIN).with_step_dt(1.0 / 60.0).with_max_steps(64).build_eframe(|cc| {
             PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
+            super::testing::not_a_mac(&cc.egui_ctx);
             cc.egui_ctx.set_embed_viewports(false);
             let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), photocraft_engine::Session::new(), crate::Services::default());
             app.background_jobs = false;
@@ -318,7 +319,7 @@ fn esc_cancels_only_the_job_of_the_windows_document() {
 
 #[test]
 fn an_idle_esc_straightens_the_windows_rotated_view_before_it_deselects() {
-    in_each_window(Tool::Move, |d| {
+    in_each_window(Tool::RectMarquee, |d| {
         d.h.state_mut().run("select.all", json!({})).unwrap();
         let key = d.key;
         super::document_windows::view_mut(d.h.state_mut(), key).unwrap().rotation = 0.5;
@@ -431,6 +432,9 @@ fn enter_and_esc_end_a_transform_a_crop_and_a_selection() {
             assert_eq!(bounds(d) != start, moves, "{key:?}: {start:?} {:?}", bounds(d));
         }
 
+        // The Move tool's idle Esc keeps the selection (#28387).
+        d.h.state_mut().ui.tool = Tool::RectMarquee;
+        d.steps(2);
         d.press(Key::A, Modifiers::COMMAND);
         assert!(d.app().session.documents()[0].doc.selection.is_some(), "Select All");
         d.press(Key::Escape, Modifiers::NONE);

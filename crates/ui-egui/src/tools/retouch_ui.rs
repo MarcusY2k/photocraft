@@ -294,10 +294,23 @@ pub(crate) fn clone_stamp_without_source(app: &mut PhotocraftApp, tool: Tool) ->
 /// Burn stroke whose brush has Airbrush build-up on carries each point's time as well, in the
 /// `[x, y, pressure, tiltX, tiltY, rotation, timeMs]` shape `paint.stroke` uses, so the dabs a
 /// pointer held still keeps laying are part of the stroke its command replays (#12682). The live
-/// preview is fed the same times, so its pixels and the command's agree.
+/// preview is fed the same times, so its pixels and the command's agree. A Color Replacement stroke
+/// carries the pen's tilt, or with Use Tablet Pressure off that it has no pen data (Brush Pose fills
+/// it in), which its preview and its command both read (#16714).
 pub(crate) fn dab_points(app: &PhotocraftApp, tool: Tool, points: &[[f64; 3]]) -> Value {
     if (matches!(tool, Tool::Dodge | Tool::Burn) && app.session.tools.brush.build_up) || (tool == Tool::Smudge && !app.session.tools.brush.spacing_enabled) {
         json!(app.stylus.stroke_points(points))
+    } else if tool == Tool::ColorReplacement {
+        let tilted = |(i, p): (usize, &[f64; 3])| {
+            let sp = app.stylus.stroke_point(i, p);
+            match (sp.pressure_present, sp.tilt_x == 0.0 && sp.tilt_y == 0.0) {
+                (true, true) => json!(p),
+                (true, false) => json!([p[0], p[1], p[2], sp.tilt_x, sp.tilt_y]),
+                // No rotation or time, a full wheel, and the marker for missing pen data.
+                (false, _) => json!([p[0], p[1], p[2], sp.tilt_x, sp.tilt_y, 0.0, 0.0, 1.0, 0.0]),
+            }
+        };
+        points.iter().enumerate().map(tilted).collect()
     } else {
         json!(points)
     }
@@ -334,7 +347,7 @@ pub(crate) fn finish_stroke_with(app: &mut PhotocraftApp, tool: Tool, points: &[
                 );
                 return true;
             }
-            ("paint.spotHealing", json!({"type": o.spot_type, "sampleAllLayers": o.sample_all.spot_healing}))
+            ("paint.spotHealing", json!({"type": o.spot_type, "mode": o.spot_mode, "sampleAllLayers": o.sample_all.spot_healing}))
         }
         Tool::Remove => {
             // The bar's Subtract from brushed area, or Alt held during the drag (#12543), takes the
@@ -382,6 +395,10 @@ pub(crate) fn finish_stroke_with(app: &mut PhotocraftApp, tool: Tool, points: &[
                 "area": o.art_history_area,
                 "tolerance": o.art_history_tolerance,
                 "opacity": app.session.tools.brush.opacity * 100.0,
+                // The tip's Spacing sets the distance of the dabs (#31192): it goes with the
+                // stroke, so a recorded step replays with the spacing it was drawn with, however
+                // the brush changes afterwards.
+                "spacing": app.session.tools.brush.spacing * 100.0,
                 // The bar's Mode list (#18329): the engine paints it or refuses it with a message.
                 "mode": app.session.tools.brush.mode.label(),
                 "pressureOpacity": app.session.tools.brush.pressure_opacity,

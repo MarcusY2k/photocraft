@@ -4,9 +4,9 @@ use super::manage::multichannel_document;
 use super::planes::{channel_format, next_alpha_name, plane_surface, read_plane, tone};
 use super::refs::{Blending, bad, doc_index, mask_plane, names_missing_layer, resolve_source, source, source_spec};
 use super::targeting::{Target, is_channel_target, is_spot_target, target, target_of, target_surface};
-use super::view::{ChannelTarget, keep_view_for_undo, view_before_step};
+use super::view::{ChannelTarget, RedoView, keep_view_for_undo_and_redo, view_before_step};
 use super::{AlphaChannel, ColorMode, EngineError, Result, SelectionMode, Session, Value, json, sel};
-use photocraft_color::blend::blend_rgb;
+use photocraft_color::blend::{BlendMode, blend_rgb};
 
 // ---------------------------------------------------------------------------------------------
 // Apply Image / Calculations
@@ -194,14 +194,26 @@ pub(super) fn apply_image(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn calculations(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "image.calculations";
-    let blending = Blending::parse(p).map_err(|e| bad(cmd, e))?;
-    // Not offered by Calculations yet (a separate item); Apply Image only.
-    if blending.whole_pixel().is_some() {
-        return Err(bad(cmd, format!("unsupported blending `{}`", p.get("blending").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase())));
-    }
+    let mut blending = Blending::parse(p).map_err(|e| bad(cmd, e))?;
     let opacity = p.get("opacity").and_then(Value::as_f64).unwrap_or(100.0).clamp(0.0, 100.0) as f32 / 100.0;
-    let s1 = source(s, &source_spec(p, "source1", "source1").unwrap_or_else(|| json!({})), cmd, true)?.remove(0);
-    let s2 = source(s, &source_spec(p, "source2", "source2").unwrap_or_else(|| json!({})), cmd, true)?.remove(0);
+    let spec1 = source_spec(p, "source1", "source1").unwrap_or_else(|| json!({}));
+    let spec2 = source_spec(p, "source2", "source2").unwrap_or_else(|| json!({}));
+    let s1 = source(s, &spec1, cmd, true)?.remove(0);
+    let s2 = source(s, &spec2, cmd, true)?.remove(0);
+    // Darker Color and Lighter Color act like Normal only where that was measured (#14513): 8-bit
+    // RGB and grayscale sources. Any other source keeps refusing them.
+    if blending.whole_pixel().is_some() {
+        for spec in [&spec1, &spec2] {
+            let d = &s.documents().get(doc_index(s, spec, "document")?).ok_or(EngineError::NoDocument)?.doc;
+            // The document's own mode, not its pixel format's, which folds Indexed and
+            // Multichannel into RGB and Bitmap and Duotone into grayscale.
+            if !matches!(d.mode, ColorMode::Rgb | ColorMode::Grayscale) || d.depth != SampleType::U8 {
+                let name = p.get("blending").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                return Err(bad(cmd, format!("unsupported blending `{name}`")));
+            }
+        }
+        blending = Blending::Mode(BlendMode::Normal);
+    }
     let mask = mask_plane(s, p, cmd)?;
     // Source 1 is blended onto Source 2.
     let out: Vec<f32> =
@@ -211,19 +223,23 @@ pub(super) fn calculations(s: &mut Session, p: &Value) -> Result<Value> {
         "newChannel" => {
             let before = view_before_step(s);
             let i = s.edit("Calculations", |doc, _| {
+                super::limit::admit_channel(doc)?;
                 let name = name.clone().unwrap_or_else(|| next_alpha_name(doc, "Alpha"));
                 let area = doc.bounds();
                 let fmt = channel_format(doc);
                 doc.channels.push(AlphaChannel::new(name, plane_surface(&out, area, fmt)));
                 Ok(doc.channels.len() - 1)
             })?;
-            // Undo targets and shows what was before, as after New Channel (#14683).
-            keep_view_for_undo(s, before);
             // The new channel is targeted like New Channel does, and shown on its own: unlike New
             // Channel, a layer mask shown on the canvas goes away too.
             target(s, ChannelTarget::Alpha(i));
             if let Some(st) = s.active_mut() {
                 st.channel_view.layer_mask = None;
+            }
+            // Undo targets and shows what was before, as after New Channel (#14683); redo targets and shows the new
+            // channel again, as the command left it (#29235).
+            if let Some(after) = s.active().map(|st| st.channel_view.clone()) {
+                keep_view_for_undo_and_redo(s, before, RedoView::Whole(Box::new(after)));
             }
             Ok(json!({ "channel": i }))
         }
@@ -234,7 +250,7 @@ pub(super) fn calculations(s: &mut Session, p: &Value) -> Result<Value> {
             let name =
                 name.unwrap_or_else(|| crate::file_cmds::untitled_name("Untitled", |n| s.documents().iter().any(|d| d.doc.name == n) || s.held_open_named(n)));
             let d = multichannel_document(&name, &like, &out);
-            let i = s.add_document(d, None);
+            let i = s.add_unsaved_document(d);
             if let Some(st) = s.active_mut() {
                 st.history.set_current_label("Calculations");
             }
@@ -254,3 +270,7 @@ pub(super) fn calculations(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "apply_image_reference_fallbacks_tests.rs"]
 mod apply_image_reference_fallbacks_tests;
+
+#[cfg(test)]
+#[path = "calculations_redo_view_tests.rs"]
+mod calculations_redo_view_tests;

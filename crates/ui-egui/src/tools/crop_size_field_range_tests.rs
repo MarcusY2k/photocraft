@@ -92,17 +92,16 @@ fn an_out_of_range_length_alerts_once_and_keeps_a_value_in_range() {
         // sit up to half a step from the end.
         let per_inch = unit.per_inch(72.0).expect("a physical unit");
         let typed_inches = typed.parse::<f64>().unwrap() / per_inch;
+        let short = typed_inches < *PIXELS.start() / RESOLUTION;
+        let closest = (if short { *PIXELS.start() } else { *PIXELS.end() }) / RESOLUTION * per_inch;
+        // The length `harness` set, which some craft-libs versions keep for a shorter entry (#27137).
+        let set = if field == "Width" { 2.0 } else { 1.0 };
         let step = 10f64.powi(-((*unit.decimals().end()).max(2) as i32));
-        if typed_inches < *PIXELS.start() / RESOLUTION {
-            let before = if field == "Width" { 2.0 } else { 1.0 };
-            assert!(
-                (length.value - before).abs() < 1e-9,
-                "{field} {typed} {unit:?}: kept {} {unit:?}, the length from before the edit is {before}",
-                length.value
-            );
-        } else {
-            let closest = *PIXELS.end() / RESOLUTION * per_inch;
-            assert!((length.value - closest).abs() <= step / 2.0, "{field} {typed} {unit:?}: kept {} {unit:?}, the closest end is {closest}", length.value);
+        let near = |end: f64| (length.value - end).abs() <= step / 2.0;
+        assert!(near(closest) || short && near(set), "{field} {typed} {unit:?}: kept {} {unit:?}, the closest end is {closest}", length.value);
+        if short {
+            // The craft-libs version pinned here keeps it, not the short end.
+            assert!((length.value - set).abs() < 1e-9, "{field} {typed} {unit:?}: kept {} {unit:?}, the length from before the edit is {set}", length.value);
         }
         let open = crate::dialogs::alerts::alerts(h.state());
         assert_eq!(open.len(), 1, "{field} {typed} {unit:?}: one alert for one typed commit");

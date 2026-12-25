@@ -13,7 +13,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDi
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
-use craft::ui::runtime::overlay;
+use craft::ui::runtime::{focus, overlay};
 use craft::ui::text::RangeAlert;
 use photocraft_engine::prefs::Unit;
 
@@ -21,6 +21,7 @@ use super::begin::{apply_edit, depth_unavailable_interpolations, enter_warp, war
 use super::commit::{apply_box, cancel};
 use super::warp::{change_grid, grid_refusal, set_reset_warp, set_warp};
 use super::{BezierMesh, PhotocraftApp, Warp, WarpStyle, json};
+use crate::dialogs::filter_dialog::warp_text_styles;
 use crate::option_cells::number;
 use crate::state::{SessionWarp, WarpGuideColor, WarpGuideOptions, WarpGuideShow};
 
@@ -44,6 +45,7 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let t = t.clone();
     let ctx = ui.ctx().clone();
     let popup_picked = t.session.warp().is_some() && bar_popup_closed(ui);
+    let popup_open = !overlay::open_popups(&ctx).is_empty();
     let (x_text, y_text) = ruler_texts(app);
     let units = size_unit_entries();
     // A copy too, so the Content-Aware Scale group can borrow the app while the bar holds it.
@@ -103,8 +105,9 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 guide_gear(&mut guides, &mut guide_alert, ui);
             }));
         }
-        bar.show(ui)
+        focus::focus_in_run(&ctx, || bar.show(ui))
     };
+    let (out, bar_focus) = out;
     // The framework returns the checkbox through a session edit as well as its settings.
     settings.show_reference_point = app.ui.tool_options.transform.show_reference_point;
     if settings != app.ui.tool_options.transform {
@@ -156,6 +159,10 @@ pub fn options_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     } else if out.discard {
         cancel(app);
+    } else if bar_focus.is_some() && !popup_open && crate::window_keys::take_escape(&ctx) {
+        // A focused button or closed list has no use for Escape, so it is the session's, as on the canvas (#29240). A
+        // text field keeps its own, and an open list or popup closes first.
+        super::escape(app);
     }
 }
 
@@ -188,8 +195,31 @@ pub(crate) fn note_press(ctx: &egui::Context, input: &egui::RawInput) {
         _ => None,
     });
     if let Some(press) = last {
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("pc-warp-bar-press"), press));
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("pc-warp-bar-press"), press);
+            // Any new press ends the pick before it.
+            data.remove_temp::<u64>(egui::Id::unique("pc-popup-click"));
+        });
     }
+    // The press or release of a click in a popup, for `popup_just_clicked`.
+    if input.events.iter().any(|event| matches!(event, egui::Event::PointerButton { .. })) {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| {
+            let press = data.get_temp::<LastPress>(egui::Id::unique("pc-warp-bar-press"));
+            if matches!(press, Some(LastPress::Pointer { in_popup: true, .. })) {
+                data.insert_temp(egui::Id::unique("pc-popup-click"), pass);
+            }
+        });
+    }
+}
+
+/// The passes a list may take to report the row a click picked.
+const PICK_PASSES: u64 = 4;
+
+/// Whether the pointer has just clicked in an open popup, so a change that arrives now is a pick from it.
+pub(crate) fn popup_just_clicked(ctx: &egui::Context) -> bool {
+    let clicked = ctx.data(|data| data.get_temp::<u64>(egui::Id::unique("pc-popup-click")));
+    clicked.is_some_and(|pass| ctx.cumulative_pass_nr().saturating_sub(pass) <= PICK_PASSES)
 }
 
 /// Whether a list or popup opened from this bar (Grid, Warp, the guide-line gear) has closed since the bar last ran, by
@@ -378,6 +408,8 @@ fn ruler_texts(app: &PhotocraftApp) -> (RulerText, RulerText) {
 /// and a cylinder has no splits or grid (its handles are its own).
 pub(super) fn style_entries() -> Vec<WarpStyleEntry> {
     let entry = |s: WarpStyle| WarpStyleEntry::new(s.id(), s.label()).preset(s.is_preset());
+    // The icons and groups of the reference's menu, shared with Warp Text (#29007).
+    let entry = |s: WarpStyle| entry(s).icon(warp_text_styles::style_icon(s)).starts_group(warp_text_styles::starts_transform_group(s));
     WarpStyle::all()
         .filter(|s| *s != WarpStyle::None)
         .map(|s| match s {
@@ -434,7 +466,7 @@ fn warp_edit(app: &mut PhotocraftApp, edit: WarpFieldsEdit) {
             let Some(style) = WarpStyle::parse(&key) else { return };
             let on_type = warps_type(app);
             match style {
-                WarpStyle::Custom => Warp::custom(w.to_mesh(1, 1), b),
+                WarpStyle::Custom => Warp::custom(w.to_mesh(1, 1), b).with_corners(&w.corners),
                 WarpStyle::None if on_type => Warp::none(b),
                 WarpStyle::None => Warp::custom(BezierMesh::identity(b, 1, 1), b),
                 // A box too thin for a cylinder keeps its shape.
@@ -532,6 +564,10 @@ pub(crate) fn run_custom_grid(app: &mut PhotocraftApp, _ctx: &egui::Context, res
         crate::dialogs::alerts::report_error(app, error);
     }
 }
+
+#[cfg(test)]
+#[path = "warp_bend_decimal_tests.rs"]
+mod warp_bend_decimal_tests;
 
 #[cfg(test)]
 #[path = "warp_custom_grid_dialog_tests.rs"]

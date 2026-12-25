@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use photocraft_doc::LayerId;
 
 use super::composite::{composite_stack_at, composite_stack_at_with};
@@ -43,6 +45,15 @@ pub fn render_tiled(doc: &Document, rect: Rect, tile: i32) -> Buffer {
     render_tiled_with(doc, rect, tile, &cx)
 }
 
+/// Render a temporary RGB transform preview containing raster proxies of plain groups. Their
+/// gradient strokes span `canvas`, the original document's canvas in work pixels, while all
+/// other layout and compositing still use `doc`.
+pub fn render_with_proxy_group_strokes(doc: &Document, rect: Rect, groups: &[photocraft_doc::LayerId], canvas: Rect) -> Buffer {
+    let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_doc(doc);
+    let cx = Ctx { proxy_group_stroke_frame: Some((groups, canvas)), ..Ctx::for_doc(doc, &patterns) };
+    render_tiled_with(doc, rect, RENDER_TILE, &cx)
+}
+
 pub(crate) fn render_tiled_with(doc: &Document, rect: Rect, tile: i32, cx: &Ctx) -> Buffer {
     match render_tiled_with_alloc(doc, rect, tile, cx, None, &InfallibleBufferAlloc) {
         Ok(buffer) => buffer,
@@ -59,6 +70,39 @@ pub fn render_cached(doc: &Document, rect: Rect, cache: &PrefixCache) -> Buffer 
     match render_tiled_with_alloc(doc, rect, RENDER_TILE, &cx, Some(cache), &InfallibleBufferAlloc) {
         Ok(buffer) => buffer,
         Err(never) => match never {},
+    }
+}
+
+/// [`render`] (with `cache`, [`render_cached`]) that gives up (`None`) soon after `stop` is set, in
+/// the middle of a tile too: for a redraw that may be replaced while it runs.
+pub fn render_until(doc: &Document, rect: Rect, cache: Option<&PrefixCache>, stop: &AtomicBool) -> Option<Buffer> {
+    let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_doc(doc);
+    let cx = Ctx::for_doc(doc, &patterns);
+    render_tiled_with_alloc(doc, rect, RENDER_TILE, &cx, cache, &StoppableBufferAlloc(stop)).ok()
+}
+
+/// [`InfallibleBufferAlloc`] that fails once its flag is set: every tile takes several buffers.
+struct StoppableBufferAlloc<'a>(&'a AtomicBool);
+
+/// The render was told to stop.
+struct Stopped;
+
+impl BufferAlloc for StoppableBufferAlloc<'_> {
+    type Error = Stopped;
+    fn check(&self) -> Result<(), Stopped> {
+        if self.0.load(Ordering::Relaxed) { Err(Stopped) } else { Ok(()) }
+    }
+    fn filled(&self, rect: Rect, color: [f32; 4]) -> Result<Buffer, Stopped> {
+        self.check()?;
+        Ok(Buffer::filled(rect, color))
+    }
+    fn clone(&self, buffer: &Buffer) -> Result<Buffer, Stopped> {
+        self.check()?;
+        Ok(buffer.clone())
+    }
+    fn scalar_filled(&self, rect: Rect, value: f32) -> Result<Vec<f32>, Stopped> {
+        self.check()?;
+        Ok(photocraft_raster::scratch::take(rect.width() as usize * rect.height() as usize, value))
     }
 }
 
@@ -116,6 +160,8 @@ struct HazeMemo {
     key: Document,
     limit: Rect,
     mode: photocraft_color::ColorMode,
+    /// [`Ctx::proxy_group_stroke_frame`]: it moves the colours of those strokes.
+    stroke_frame: Option<(Vec<LayerId>, Rect)>,
     /// [`photocraft_raster::spill::read_error_generation`]: a scratch tile that failed or
     /// recovered since reads other pixels, although the document compares equal.
     scratch: u64,
@@ -189,12 +235,13 @@ fn haze_factor(limit: Rect) -> u32 {
 }
 
 /// The haze colours of `doc`'s Dehaze layers, from one render of `limit` in `cx`'s modes: each
-/// layer there sees its whole input. Without the layers the render never reached (hidden by a
-/// mask, say).
+/// layer there sees its whole input. `stroke_frame` is `cx`'s, in `doc`'s pixels. Without the
+/// layers the render never reached (hidden by a mask, say).
 fn found_haze<'a, A: BufferAlloc>(
     doc: &'a Document,
     limit: Rect,
     cx: &Ctx,
+    stroke_frame: Option<super::ctx::ProxyStrokeFrame<'a>>,
     patterns: &'a pattern::PreparedPatterns<'a>,
     alloc: &A,
 ) -> Result<HazeByLayer, A::Error> {
@@ -204,6 +251,7 @@ fn found_haze<'a, A: BufferAlloc>(
         transfer: cx.transfer,
         curve_levels: cx.curve_levels,
         doc: cx.doc.map(|_| doc),
+        proxy_group_stroke_frame: stroke_frame,
         ..Ctx::for_doc(doc, patterns)
     };
     recorder.set_fx_clip(limit);
@@ -217,10 +265,12 @@ fn found_haze<'a, A: BufferAlloc>(
 fn found_haze_reduced<A: BufferAlloc>(doc: &Document, k: u32, limit: Rect, wanted: &[LayerId], cx: &Ctx, alloc: &A) -> Result<HazeByLayer, A::Error> {
     let s = i32::try_from(k).unwrap_or(i32::MAX);
     let up = |v: i32| v.div_euclid(s) + i32::from(v.rem_euclid(s) != 0);
-    let area = Rect::new(limit.x0.div_euclid(s), limit.y0.div_euclid(s), up(limit.x1), up(limit.y1));
+    let reduce = |r: Rect| Rect::new(r.x0.div_euclid(s), r.y0.div_euclid(s), up(r.x1), up(r.y1));
+    let area = reduce(limit);
+    let stroke_frame = cx.proxy_group_stroke_frame.map(|(ids, canvas)| (ids, reduce(canvas)));
     let find = |small: &Document| {
         let patterns = pattern::PreparedPatterns::new(&small.patterns, pattern::PREPARED_PATTERN_BYTES).in_doc(small);
-        found_haze(small, area, cx, &patterns, alloc)
+        found_haze(small, area, cx, stroke_frame, &patterns, alloc)
     };
     let mut small = super::proxy::proxy_document(doc, k);
     scale_vector_masks(&mut small.layers, 1.0 / f64::from(k));
@@ -281,16 +331,26 @@ fn prepare_haze<A: BufferAlloc>(doc: &Document, limit: Rect, cx: &Ctx, alloc: &A
     let scratch = spill::read_error_generation();
     let remembered = {
         let memo = HAZE_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        memo.as_ref().filter(|m| m.scratch == scratch && m.limit == limit && m.mode == cx.mode && m.key == key).map(|m| m.colours.clone())
+        memo.as_ref()
+            .filter(|m| {
+                let framed = m.stroke_frame.as_ref().map(|(ids, canvas)| (ids.as_slice(), *canvas));
+                m.scratch == scratch && m.limit == limit && m.mode == cx.mode && framed == cx.proxy_group_stroke_frame && m.key == key
+            })
+            .map(|m| m.colours.clone())
     };
     let colours = match remembered {
         Some(colours) => colours,
         None => {
             let k = haze_factor(limit);
-            let colours = if k == 1 { found_haze(doc, limit, cx, cx.patterns, alloc)? } else { found_haze_reduced(doc, k, limit, &wanted, cx, alloc)? };
+            let colours = if k == 1 {
+                found_haze(doc, limit, cx, cx.proxy_group_stroke_frame, cx.patterns, alloc)?
+            } else {
+                found_haze_reduced(doc, k, limit, &wanted, cx, alloc)?
+            };
             // Not kept when a scratch tile was unreadable: the colours may be of its placeholder.
             if !spill::any_failed() && spill::read_error_generation() == scratch {
-                let memo = HazeMemo { key, limit, mode: cx.mode, scratch, colours: colours.clone() };
+                let stroke_frame = cx.proxy_group_stroke_frame.map(|(ids, canvas)| (ids.to_vec(), canvas));
+                let memo = HazeMemo { key, limit, mode: cx.mode, stroke_frame, scratch, colours: colours.clone() };
                 *HAZE_MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(memo);
             }
             colours
@@ -791,6 +851,7 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             tone_luts: prepare_tones(std::slice::from_ref(layer), 0),
             curve_levels: true,
             doc: None,
+            proxy_group_stroke_frame: None,
             layer_keys: Default::default(),
             haze: Default::default(),
         },
@@ -875,6 +936,10 @@ mod fallible_bands_tests {
     impl BufferAlloc for FailBufferAt {
         type Error = usize;
 
+        fn check(&self) -> Result<(), Self::Error> {
+            self.attempt()
+        }
+
         fn filled(&self, rect: Rect, color: [f32; 4]) -> Result<Buffer, Self::Error> {
             self.attempt()?;
             Buffer::try_filled(rect, color).map_err(|_| usize::MAX)
@@ -940,6 +1005,20 @@ mod fallible_bands_tests {
         assert_eq!(composited, regular);
         let alloc = FallibleBufferAlloc;
         assert_eq!(render_tiled_with_alloc(&doc, rect, 8, &ctx, None, &alloc).unwrap(), regular);
+    }
+
+    /// The native CMYK and Lab passes take one buffer for the whole rect: they stop at a band.
+    #[test]
+    fn native_ink_and_lab_renders_stop_after_their_output_buffer() {
+        for mode in [ColorMode::Cmyk, ColorMode::Lab] {
+            let mut doc = Document::with_background("native", Size::new(64, 64), mode, SampleType::U8, Color::WHITE);
+            doc.layers.push(Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert)));
+            assert!(native::render_cmyk(&doc, doc.bounds(), 8).is_some() || native_lab::render_lab(&doc, doc.bounds(), 8).is_some(), "{mode:?} is native");
+            let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_doc(&doc);
+            let cx = Ctx::for_doc(&doc, &patterns);
+            let alloc = FailBufferAt { fail_at: 2, attempts: AtomicUsize::new(0) };
+            assert_eq!(render_tiled_with_alloc(&doc, doc.bounds(), 8, &cx, None, &alloc).err(), Some(2), "{mode:?}");
+        }
     }
 
     #[test]

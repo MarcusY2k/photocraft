@@ -28,11 +28,13 @@ pub(crate) mod background_redraw;
 pub(crate) mod cam_preview;
 pub mod canvas_tool_menu;
 pub mod channel_view;
+pub(crate) mod crop_past_canvas;
 pub(crate) mod cursor_policy;
 mod display;
 pub(crate) mod document_area;
 pub(crate) mod document_display;
 pub(crate) mod document_windows;
+pub(crate) mod drag_picture;
 mod eyedropper_tool;
 pub(crate) mod filter_preview;
 pub mod gpu_canvas;
@@ -260,6 +262,12 @@ mod tab_profile_mismatch_mark_tests;
 
 #[cfg(test)]
 mod tabs_tests;
+
+#[cfg(test)]
+mod document_tab_empty_bar_menu_tests;
+
+#[cfg(test)]
+mod document_tab_consolidate_here_tests;
 
 #[cfg(test)]
 mod document_tab_cycle_order_tests;
@@ -894,6 +902,9 @@ mod direct_selection_cursor_tests;
 #[path = "pen_gesture_owner_tests.rs"]
 mod pen_gesture_owner_tests;
 
+#[cfg(test)]
+#[path = "path_selection_ctrl_alt_cursor_tests.rs"]
+mod path_selection_ctrl_alt_cursor_tests;
 #[cfg(test)]
 #[path = "path_selection_cursor_tests.rs"]
 mod path_selection_cursor_tests;
