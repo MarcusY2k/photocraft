@@ -12,8 +12,8 @@ use craft::layers::ui::filter::{EffectKind, FilterBy, FilterKind, LayerAttribute
 use craft::layers::ui::panel::MenuTarget;
 use craft::layers::ui::thumbs::{LayerThumb, LayerThumbKind, ThumbContents};
 use craft::layers::ui::tree::{
-    LayerInfo, LayerKind, LayerLocks, LayerPart, LayerProperties, LayerRowKey, LayerSelection, LayerTree, LayersFooterState, MaskInfo, SubRow, SubRowGroup,
-    SubRows, ThumbBadge,
+    BlendIcon, LayerInfo, LayerKind, LayerLocks, LayerPart, LayerProperties, LayerRowKey, LayerSelection, LayerTree, LayersFooterState, MaskInfo, SubRow,
+    SubRowGroup, SubRows, ThumbBadge,
 };
 use craft::theme::LabelColor as UiLabel;
 use craft::ui::contract::{Entry, MemoProps, PlainData, ReorderMove, Tracked};
@@ -38,9 +38,10 @@ use serde_json::{Value, json};
 use crate::PhotocraftApp;
 
 const SOLID_COLOR: &str = "layer.newFillLayer.solidColor";
+const GRADIENT_FILL: &str = "layer.newFillLayer.gradient";
 
 /// The fill layers the footer's new-adjustment menu lists under its adjustments.
-const FOOTER_FILLS: [&str; 3] = [SOLID_COLOR, "layer.newFillLayer.gradient", "layer.newFillLayer.pattern"];
+const FOOTER_FILLS: [&str; 3] = [SOLID_COLOR, GRADIENT_FILL, "layer.newFillLayer.pattern"];
 
 /// The adjustment layers the footer's new-adjustment menu lists, each as its command id, label and icon: the
 /// Adjustments panel's kinds, Clarity and Dehaze and Grain. A RAW Develop layer is made by command only until the RAW
@@ -147,6 +148,8 @@ struct LayersFacts<'a> {
     foreign_drag: bool,
     picked: Option<crate::smart_ui::FilterDrag>,
     no_thumbnails: bool,
+    /// [`PhotoLayers::pixel_stretch`].
+    pixel_stretch: u32,
     /// The Layer Style dialog's live preview document, by address (it is replaced, never changed in place): the
     /// panel's Opacity, Fill and blending badge follow it (#14861).
     live: Option<usize>,
@@ -194,6 +197,7 @@ pub(crate) fn model(
         foreign_drag,
         picked,
         no_thumbnails: no_thumbnails(app),
+        pixel_stretch: app.ui.view.display_aspect().to_bits(),
         live: crate::layer_style::live_document(app, st.doc.id).map(|d| Arc::as_ptr(&d) as usize),
     };
     craft::ui::runtime::derived::derived(app.ctx(), model_id(), &facts, || Some(Tracked::new(PhotoLayers::new(app, st, filter, foreign_drag, picked))))
@@ -280,6 +284,8 @@ pub(crate) struct PhotoLayers {
     picked: Option<crate::smart_ui::FilterDrag>,
     /// The rows show no thumbnails: each layer's kind glyph stands in for its thumbnail (#23461).
     no_thumbnails: bool,
+    /// The bits of the view's horizontal pixel stretch (`ViewOptions::display_aspect`), which pixel layers' thumbnails take.
+    pixel_stretch: u32,
     /// The Layer Style dialog's live preview of the document while Preview is on: the panel's Opacity, Fill and
     /// blending badge follow it before OK (#14861).
     #[plain_data(assume = "the document is replaced, never changed in place, while an Arc to it is shared")]
@@ -332,6 +338,7 @@ impl PhotoLayers {
             foreign_drag,
             picked,
             no_thumbnails: no_thumbnails(app),
+            pixel_stretch: app.ui.view.display_aspect().to_bits(),
             live: crate::layer_style::live_document(app, st.doc.id),
         }
     }
@@ -349,13 +356,28 @@ impl PhotoLayers {
         self.doc.layer(*id)
     }
 
+    /// The layer whose blend mode, Opacity, Fill and locks the panel shows: the topmost selected one, whichever was
+    /// clicked last (#31406).
+    fn shown_layer(&self) -> Option<&Layer> {
+        // The selection runs bottom to top, except that a group comes before the layers in it and stands above them.
+        let mut shown = *self.selected.last()?;
+        let mut at = self.parent(&shown);
+        while let Some(group) = at {
+            if self.selected.contains(&group) {
+                shown = group;
+            }
+            at = self.parent(&group);
+        }
+        self.layer(&shown)
+    }
+
     /// The layers a property edit changes: every selected layer with the active one among them,
     /// the Background left out of a several-layer change (#5856), else the active one.
     pub(crate) fn targets(&self) -> Vec<LayerId> {
         let Some(active) = self.active_layer else { return Vec::new() };
         let selection = self.selected.clone();
         if selection.len() > 1 && selection.contains(&active) {
-            selection.iter().copied().filter(|id| *id == active || !self.doc().is_background(*id)).collect()
+            selection.iter().copied().filter(|id| !self.doc().is_background(*id)).collect()
         } else {
             vec![active]
         }
@@ -503,6 +525,11 @@ impl LayerTree for PhotoLayers {
         info.linked = l.link_group.is_some();
         info.blend_key = l.blend.key().to_string();
         info.blend_label = (!matches!(l.blend, BlendMode::Normal | BlendMode::PassThrough)).then(|| tl!(l.blend.label()).to_string());
+        // The mode's group glyph sits before the label and stays when a narrow panel drops it (#18374).
+        info.blend_icon = info.blend_label.is_some().then(|| {
+            let group = super::BlendGroup::of(l.blend);
+            BlendIcon::new(group.icon(), group.name())
+        });
         info.effect_kinds = l.effects.items.iter().filter(|e| e.enabled()).filter_map(effect_kind).collect();
         let blended = self.live_layer(l);
         info.advanced_blending = blended.excluded_channels != 0 || blended.advanced != Default::default() || !blended.blend_if.is_default();
@@ -642,7 +669,7 @@ impl LayerTree for PhotoLayers {
     }
 
     fn properties(&self) -> Option<LayerProperties> {
-        let l = self.active_layer.and_then(|id| self.layer(&id))?;
+        let l = self.shown_layer()?;
         let mut p = LayerProperties::new(l.blend.key().to_string());
         // Pass Through is a group's mode: offered only when every target is a group.
         p.group = self.targets().iter().all(|id| self.layer(id).is_some_and(Layer::is_group));
@@ -664,12 +691,19 @@ impl LayerTree for PhotoLayers {
         let current = BlendMode::from_key(current).or_else(|| blend_of(current)).unwrap_or(BlendMode::Normal);
         let current = if current.has_psd_equivalent() { BlendMode::Normal } else { current };
         CACHE.get_or_build((group, current), || {
+            // `blend_entry` makes the layer's own extra mode (Reflect, Negation...) head a group of its own.
             let modes: Vec<BlendKeyEntry<BlendMode>> =
                 super::layers::blend_options(group, current).into_iter().map(|(m, _)| super::blend_entry(m, m)).collect();
             blend_entries(&modes, |mode| Label::from(tl!(mode.key.label()).to_string()))
                 .into_iter()
                 .map(|entry| match entry.value() {
-                    Some(mode) => Entry::new(mode.key().to_string(), entry.label().clone()),
+                    Some(mode) => {
+                        let keyed = Entry::new(mode.key().to_string(), entry.label().clone());
+                        match entry.icon_spec() {
+                            Some(icon) => keyed.icon(icon.clone()),
+                            None => keyed,
+                        }
+                    }
                     None => Entry::separator(),
                 })
                 .collect()
@@ -707,7 +741,7 @@ impl LayerTree for PhotoLayers {
             adjustments.push(Entry::emphasized_separator());
             adjustments.extend([
                 Entry::new(SOLID_COLOR.to_string(), tl!("Solid Color…").to_string()).icon(IconSpec::svg(IconId::new("circle_filled"))),
-                Entry::new("layer.newFillLayer.gradient".to_string(), tl!("Gradient…").to_string()).icon(IconSpec::svg(IconId::new("gradient"))),
+                Entry::new(GRADIENT_FILL.to_string(), tl!("Gradient…").to_string()).icon(IconSpec::svg(IconId::new("gradient"))),
                 Entry::new("layer.newFillLayer.pattern".to_string(), tl!("Pattern…").to_string()).icon(IconSpec::svg(IconId::new("grid"))),
             ]);
             let mut styles = vec![Entry::new(String::new(), tl!("Blending Options…").to_string()), Entry::separator()];
@@ -827,8 +861,16 @@ impl LayerTree for PhotoLayers {
             // The masks show the whole canvas.
             _ => doc.bounds(),
         };
-        Some(crate::app::thumb_aspect_of(shown))
+        let stretch = self.layer(&key.layer).map_or(1.0, |l| thumb_stretch(l, key, f32::from_bits(self.pixel_stretch)));
+        Some(crate::app::thumb_aspect_of(shown, stretch))
     }
+}
+
+/// The horizontal stretch of the thumbnail `key` of `layer` under the view's pixel stretch `view`: a pixel layer's own
+/// picture of the whole document takes it (#27931); masks, other layer kinds and Layer Bounds stay square-pixelled.
+fn thumb_stretch(layer: &Layer, key: &LayerThumb<LayerId>, view: f32) -> f32 {
+    let pixels = key.kind == LayerThumbKind::Pixels && key.contents != ThumbContents::LayerBounds && matches!(layer.content, LayerContent::Raster(_));
+    if pixels { view } else { 1.0 }
 }
 
 /// Whether the Layers panel shows no thumbnails (No Thumbnails).
@@ -927,9 +969,9 @@ fn arrow_entries(doc: &Document, group: LayerId) -> Option<[Entry<String>; 2]> {
     Some([Entry::new(GROUP_THIS.to_string(), this.to_string()), Entry::new(GROUP_OTHERS.to_string(), others.to_string())])
 }
 
-/// The vector mask thumbnail menu's first entry: what a pick does to the mask.
-fn vector_mask_toggle_label(enabled: bool) -> &'static str {
-    if enabled { tl!("Disable Vector Mask") } else { tl!("Enable Vector Mask") }
+/// What a pick does to a vector mask, in the thumbnail's menu and in Layer › Vector Mask. English: each menu translates it.
+pub(crate) fn vector_mask_toggle_label(enabled: bool) -> &'static str {
+    if enabled { tl_en!("Disable Vector Mask") } else { tl_en!("Enable Vector Mask") }
 }
 
 /// The four thumbnail sizes, in menu order.
@@ -1167,7 +1209,7 @@ pub(crate) fn row_menu_rows(app: &PhotocraftApp, tree: &PhotoLayers, target: &Me
             let Some(mask) = tree.layer(&id).and_then(|l| l.vector_mask.as_ref()) else { return Vec::new() };
             let entry = |command: &str, label: &str| Entry::new(format!("{VECTOR_MASK}{command}"), label.to_string());
             vec![
-                entry("layer.vectorMask.enabled", vector_mask_toggle_label(mask.enabled)),
+                entry("layer.vectorMask.enabled", tl!(vector_mask_toggle_label(mask.enabled))),
                 Entry::separator(),
                 entry("layer.vectorMask.delete", tl!("Delete Vector Mask")),
                 // Greyed while the mask is disabled, as in the reference.
@@ -1441,10 +1483,10 @@ impl LayerThumbDisplay {
         Some(Self { canvas: canvas? })
     }
 
-    fn render(&self, surface: &Surface, frame: Rect, request: &ThumbRequest, paper: &ThumbPaper) -> egui::ColorImage {
+    fn render(&self, surface: &Surface, frame: Rect, stretch: f32, request: &ThumbRequest, paper: &ThumbPaper) -> egui::ColorImage {
         let format = surface.format();
         let mut pixel = [0.0; 4];
-        let (w, h, px) = reduced(frame, request.side, |x, y| {
+        let (w, h, px) = reduced(frame, request.side, stretch, |x, y| {
             surface.read_pixel(x, y, &mut pixel[..format.channels()]);
             photocraft_raster::to_rgba(&format, &pixel)
         });
@@ -1537,11 +1579,13 @@ const THUMB_SAMPLES: u32 = 4;
 /// Document area `frame` reduced to a picture `side` pixels on its longer side, at `thumb_image`'s size: each texel
 /// the premultiplied average of up to [`THUMB_SAMPLES`]² pixels spread evenly over its part of the frame, so fine
 /// detail stays legible instead of aliasing to whichever pixel sits at the texel's centre (#12055); a texel spanning
-/// one pixel or less reads the one at its centre. `read` gives the straight RGBA of the pixel at document `(x, y)`; the result is straight RGBA, by rows.
-fn reduced(frame: Rect, side: u32, mut read: impl FnMut(i32, i32) -> [f32; 4]) -> (usize, usize, Vec<[f32; 4]>) {
+/// one pixel or less reads the one at its centre. `stretch` scales the picture's width against its height (the view's
+/// pixel aspect). `read` gives the straight RGBA of the pixel at document `(x, y)`; the result is straight RGBA, by rows.
+fn reduced(frame: Rect, side: u32, stretch: f32, mut read: impl FnMut(i32, i32) -> [f32; 4]) -> (usize, usize, Vec<[f32; 4]>) {
     let (fw, fh) = (i64::from(frame.width().max(1)), i64::from(frame.height().max(1)));
-    let scale = f64::from(side.max(1)) / fw.max(fh) as f64;
-    let (w, h) = (((fw as f64 * scale).round() as i64).max(1), ((fh as f64 * scale).round() as i64).max(1));
+    let wide = fw as f64 * f64::from(stretch);
+    let scale = f64::from(side.max(1)) / wide.max(fh as f64);
+    let (w, h) = (((wide * scale).round() as i64).max(1), ((fh as f64 * scale).round() as i64).max(1));
     // Samples per texel along each axis: the pixels a texel spans, at most THUMB_SAMPLES.
     let n = ((fw + w - 1) / w).max((fh + h - 1) / h).clamp(1, i64::from(THUMB_SAMPLES));
     // The document coordinates of the samples along an axis `len` pixels long from `origin`, `n` per texel of `count`.
@@ -1583,8 +1627,8 @@ fn reduced(frame: Rect, side: u32, mut read: impl FnMut(i32, i32) -> [f32; 4]) -
 }
 
 /// [`reduced`] as a picture.
-fn reduced_image(frame: Rect, side: u32, read: impl FnMut(i32, i32) -> [f32; 4]) -> egui::ColorImage {
-    let (w, h, px) = reduced(frame, side, read);
+fn reduced_image(frame: Rect, side: u32, stretch: f32, read: impl FnMut(i32, i32) -> [f32; 4]) -> egui::ColorImage {
+    let (w, h, px) = reduced(frame, side, stretch, read);
     let pixels = px.into_iter().map(|c| {
         let [r, g, b, a] = rgba8(c);
         egui::Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -1624,7 +1668,8 @@ impl ThumbSource<LayerThumb<LayerId>> for PhotoThumbs<'_> {
             return revision;
         }
         let display = l.surface().and_then(|surface| self.display_for(surface)).map(|display| display.canvas.key);
-        Revision::of(&(revision.get(), display, self.paper.revision(), request.pixels_per_point.to_bits()))
+        let stretch = thumb_stretch(l, key, self.app.ui.view.display_aspect()).to_bits();
+        Revision::of(&(revision.get(), display, self.paper.revision(), request.pixels_per_point.to_bits(), stretch))
     }
 
     fn render(&self, key: &LayerThumb<LayerId>, request: &ThumbRequest) -> ThumbRender {
@@ -1648,7 +1693,7 @@ impl PhotoThumbs<'_> {
         let size = |r: photocraft_geom::Rect| craft::behavior::PixelSize::new(r.width().max(1), r.height().max(1));
         let gray = |surface: &photocraft_raster::Surface| {
             let mut v = [0.0f32; 1];
-            reduced_image(canvas, request.side, |x, y| {
+            reduced_image(canvas, request.side, 1.0, |x, y| {
                 surface.read_pixel(x, y, &mut v);
                 let g = v[0].clamp(0.0, 1.0);
                 [g, g, g, 1.0]
@@ -1693,12 +1738,13 @@ impl PhotoThumbs<'_> {
                         Some(place) if key.kind == LayerThumbKind::FrameContent => place,
                         _ => crate::app::layer_thumb_frame(l, area, key.contents == ThumbContents::LayerBounds),
                     };
+                    let stretch = thumb_stretch(l, key, self.app.ui.view.display_aspect());
                     if let Some(display) = self.display_for(surface) {
-                        return ThumbRender::Ready(display.render(surface, frame, request, &self.paper));
+                        return ThumbRender::Ready(display.render(surface, frame, stretch, request, &self.paper));
                     }
                     let n = surface.channels();
                     let mut px = [0.0f32; 8];
-                    ThumbRender::Ready(reduced_image(frame, request.side, |x, y| {
+                    ThumbRender::Ready(reduced_image(frame, request.side, stretch, |x, y| {
                         let Some(px) = px.get_mut(..n) else { return [0.0; 4] };
                         surface.read_pixel(x, y, px);
                         photocraft_raster::to_rgba(&surface.format(), px)
@@ -1749,6 +1795,10 @@ mod layers_row_menu_copy_css_svg_tests;
 #[cfg(test)]
 #[path = "layers_row_menu_type_entries_tests.rs"]
 mod layers_row_menu_type_entries_tests;
+
+#[cfg(test)]
+#[path = "layers_several_selected_values_tests.rs"]
+mod layers_several_selected_values_tests;
 
 #[cfg(test)]
 #[path = "layers_row_menu_fits_tests.rs"]

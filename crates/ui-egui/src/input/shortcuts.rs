@@ -489,7 +489,7 @@ fn handle_escape_and_view_keys(app: &mut PhotocraftApp, ctx: &egui::Context, vie
         crate::layer_picker::cancel(app);
         return;
     }
-    // Esc with no active operation leaves a full screen mode, else deselects (#2674), like ⌘D.
+    // Esc with no active operation leaves Full Screen Mode, else deselects (#2674), like ⌘D.
     // The key is never taken from a state that handles Esc itself: a gesture on the canvas (a
     // marquee being drawn, a Direct Selection drag on an anchor, whose release is still to come,
     // #13072), inline type, the palette, the canvas menu, the brush picker, Rotate View, any dialog
@@ -513,16 +513,17 @@ fn handle_escape_and_view_keys(app: &mut PhotocraftApp, ctx: &egui::Context, vie
         view.rotation = 0.0;
         return;
     }
-    // Both full screen modes (with and without the menu bar) return to Standard, as in Photoshop
-    // (#4116). The shell brings the window to the mode it binds, and the Screen Mode check follows it.
-    if !esc_taken && app.ui.view.screen_mode != craft::ui::shell::ScreenMode::Standard && crate::window_keys::take_escape(ctx) {
+    // Only Full Screen Mode returns to Standard (#4116). Full Screen Mode With Menu Bar keeps the mode, as in the
+    // reference application (#31531), and Esc goes on as in Standard. The shell brings the window to the mode it
+    // binds, and the Screen Mode check follows it.
+    if !esc_taken && app.ui.view.screen_mode == craft::ui::shell::ScreenMode::FullScreen && crate::window_keys::take_escape(ctx) {
         app.ui.view.screen_mode = craft::ui::shell::ScreenMode::Standard;
         return;
     }
-    // The Brush and the Selection Brush leave the selection alone on an idle Esc, as the reference
-    // application does (#17609, #20341).
+    // The Brush, the Selection Brush and the Move tool leave the selection alone on an idle Esc, as the
+    // reference application does (#17609, #20341, #28387).
     if !esc_taken
-        && !matches!(app.ui.tool, Tool::Brush | Tool::SelectionBrush)
+        && !matches!(app.ui.tool, Tool::Brush | Tool::SelectionBrush | Tool::Move)
         && app.session.active().is_some_and(|st| st.doc.selection.is_some())
         && crate::window_keys::take_escape(ctx)
     {
@@ -596,6 +597,10 @@ mod shared_tool_letter_tests;
 #[cfg(test)]
 #[path = "brush_escape_keeps_selection_tests.rs"]
 mod brush_escape_keeps_selection_tests;
+
+#[cfg(test)]
+#[path = "move_escape_keeps_selection_tests.rs"]
+mod move_escape_keeps_selection_tests;
 
 #[cfg(test)]
 #[path = "repeat_clipboard_keys_tests.rs"]

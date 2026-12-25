@@ -71,7 +71,8 @@ pub struct DocState {
     pub channel_view: channel_cmds::ChannelView,
     /// The channel views undo brings back, by the step they belong to: the ids of the history
     /// states New Channel or Calculations started from and made (#14683), and the changes to the view redo makes again, in order. View state, not history.
-    pub(crate) undo_channel_views: Vec<(u64, u64, channel_cmds::ChannelView, Vec<channel_cmds::RedoView>)>,
+    /// Without a view (Add Layer Mask, #31478), undo leaves the view alone.
+    pub(crate) undo_channel_views: Vec<(u64, u64, Option<channel_cmds::ChannelView>, Vec<channel_cmds::RedoView>)>,
     /// The painting symmetry of the history states a step that changed it started from or made:
     /// Delete Path of the symmetry's source (#17384), New Symmetry Path and Transform Path of the
     /// symmetry (#17381), a canvas or artboard edit that moved it, and an action's single state.
@@ -552,6 +553,10 @@ pub struct ToolState {
     /// The presets of the shell's recently used brushes: library edits keep the ones that share a name on their own
     /// preset, as `tool_presets`, and the shell takes the result over.
     pub followed_presets: Vec<FollowedPreset>,
+    /// The pattern of the preset picked last, when it was saved with Include Pattern: the shell takes it after the
+    /// command and gives it to the Pattern Stamp if that is the active tool (#28230). A later pick of a preset without
+    /// a pattern keeps it pending, so a script that picks several presets in one command ends with the last pattern.
+    pub picked_pattern: Option<String>,
     /// Which case-insensitive name match was picked. Commands given only a name pick the first.
     pub current_preset_occurrence: usize,
     /// The remembered group (None for a factory brush) and occurrence within it,
@@ -800,6 +805,7 @@ impl Default for ToolState {
             current_preset: None,
             tool_presets: Vec::new(),
             followed_presets: Vec::new(),
+            picked_pattern: None,
             current_preset_occurrence: 0,
             pending_preset_entry: None,
             brush_rev: 0,
@@ -835,6 +841,8 @@ pub struct CopiedStyle {
     /// The patterns its effects use (texture, pattern overlay, pattern stroke): Paste Layer Style
     /// adds the ones the target document lacks, so the effects there still find them.
     pub patterns: Vec<photocraft_doc::Pattern>,
+    /// The resolution of the document it was copied in: Paste Layer Style keeps the printed size of the effects.
+    pub resolution_dpi: f32,
 }
 
 /// Copy Shape Attributes (#18487): a shape layer's fill and stroke, each `None` when it had none (pasting that

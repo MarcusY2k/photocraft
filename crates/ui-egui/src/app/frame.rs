@@ -108,6 +108,8 @@ impl PhotocraftApp {
         type_tool::end_if_left(self);
         transform_tool::end_if_left(self);
         prefs_ui::tick(self, ctx, web_time::Instant::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tick_doc_watch(ctx);
         updates_ui::tick(self);
         #[cfg(not(target_arch = "wasm32"))]
         crate::text::installed_fonts::tick(self, ctx);
@@ -246,7 +248,7 @@ impl PhotocraftApp {
         // Home is only the menu bar and the Home content; the saved panel prefs are untouched.
         let home = self.home_screen_up();
         let panels_on = &self.ui.panels;
-        let (menu_bar, options_bar, status_bar) = (panels_on.menu_bar, panels_on.options_bar, panels_on.status_bar);
+        let (menu_bar, options_bar) = (panels_on.menu_bar, panels_on.options_bar);
         // The shell binds a copy of the options bar's place; a grip drop writes it, and it goes back through the
         // workspace's one writer after the pass. Home hides the docked bar; a floating bar stays over it.
         let mut options_place = self.workspaces.options_place;
@@ -256,7 +258,7 @@ impl PhotocraftApp {
         if !options_shown {
             self.ui.tool_preset_picker = false;
         }
-        let shell_status = status_bar && !home && panels::status_bar::uses_shell_slot(self);
+        let shell_status = panels::status_bar::shown(self) && !home && panels::status_bar::uses_shell_slot(self);
         let window_title = panels::title_bar::window_title(self);
         let auto_show_hidden_panels = self.session.prefs().workspace.auto_show_hidden_panels;
         // The shell binds a copy of the mode, since `show` takes the app too; the copy goes back
@@ -295,6 +297,7 @@ impl PhotocraftApp {
             .fixed_floating_options_bar(1100, 14, 34)
             .status(shell_status, |app| Some(panels::region_versions::status_bar(app)), |ui, _cx, app| panels::status_bar(app, ui))
             .body(|ui, cx, app| {
+                app.full_screen_bars = cx.shell().is_some_and(|shell| crate::view_cmds::tab_shows_bars(&shell));
                 // The body runs every pass; the dock's columns and the document area replay while their versions hold.
                 canvas::document_area::each_pass(app, ui.ctx());
                 app.framework.windows.note_main(ui);
@@ -362,6 +365,8 @@ impl PhotocraftApp {
         view_cmds::persist(self, &ctx);
         // And the Color panel's options (#9592, #22756).
         crate::color_panel_ui::persist(self);
+        // What this frame did can leave a layer selected that the Layers panel filter hides (#27780).
+        crate::layer_filter_ui::settle::settle(self, &ctx);
         // Synthetic input judges the previews of the dialogs it opened or edited this pass; input
         // that began mid-pass (no snapshot to compare) could have reached any open dialog.
         match self.automation_pass_dialogs.take() {

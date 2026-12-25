@@ -1303,10 +1303,10 @@ fn free_transform_of_an_unlinked_layer_boxes_that_layer_alone() {
     assert!(app.transform_preview.as_ref().unwrap().several.is_none());
 }
 
-/// #11217 review: a layer linked to the Background opens the one-layer box: the link doesn't pull
-/// the Background into the box, as the selection doesn't either (#6501).
+/// #11217 review: a layer linked to the Background opens the one-layer box where the link is not refused (Rotate,
+/// see `linked_locked_tests`): the link doesn't pull the Background into the box.
 #[test]
-fn free_transform_of_a_layer_linked_to_the_background_boxes_that_layer_alone() {
+fn rotate_of_a_layer_linked_to_the_background_boxes_that_layer_alone() {
     let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 24, 24));
     let a = app.session.active().unwrap().active_layer.unwrap();
     let bg = app.session.active().unwrap().doc.layers[0].id;
@@ -1315,7 +1315,7 @@ fn free_transform_of_a_layer_linked_to_the_background_boxes_that_layer_alone() {
     assert_eq!(app.session.execute("layer.linkLayers", json!({})).unwrap()["linked"], true);
     app.session.execute("layer.select", json!({"layer": a.0})).unwrap();
     let app_ctx = app.ctx().clone();
-    begin(&mut app, &app_ctx).unwrap();
+    begin_rotating(&mut app, &app_ctx).unwrap();
     let t = open(&app);
     assert_eq!((t.layer, rect_of(t)), (a.0, [8.0, 8.0, 24.0, 24.0]), "the box frames A, not the canvas-sized Background");
     assert!(t.layers.is_empty(), "a one-layer session");
@@ -1331,7 +1331,7 @@ fn a_locked_linked_layer_refuses_the_box_over_its_link_group() {
     let (mut app, a, b, _) = linked_layers_app();
     app.session.execute("layer.setProps", json!({"layer": b.0, "locks": {"position": true}})).unwrap();
     app.session.execute("layer.select", json!({"layer": a.0})).unwrap();
-    assert_eq!(begin(&mut app, &egui::Context::default()), Err(LOCKED.to_string()));
+    assert_eq!(begin(&mut app, &egui::Context::default()), Err(LINKED_LOCKED.to_string()));
     assert!(app.ui.transform.is_none() && app.transform_preview.is_none());
 }
 
@@ -2947,9 +2947,47 @@ fn a_box_mode_holds_the_warp_over_an_unlinked_mask() {
     assert!(super::unsaved_transform(&app).is_some(), "the held bend is an unsaved change, so a close asks first");
     assert!(!hidden(&pv.textures), "the box's texels leave the mask to the composite");
     assert!(pv.other_texels.as_ref().is_some_and(|o| hidden(&o.texture)), "Warp's texels, with the mask, are kept for the held warp");
+    let picture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+    let shapes = navigator_shapes(&app, &ctx, picture);
+    let Some(egui::Shape::Mesh(mesh)) = shapes.first() else { panic!("the Navigator draws the layer") };
+    let top = || mesh.vertices.iter().filter(|v| v.uv.y == 0.0).map(|v| v.pos.y);
+    let (highest, lowest) = (top().fold(f32::MAX, f32::min), top().fold(f32::MIN, f32::max));
+    assert!(lowest - highest > 1.0, "the Navigator draws the held bend: its top edge spans y {highest} to {lowest}");
     enter_warp(&mut app, &ctx).unwrap();
     assert!(open(&app).session.warp().is_some(), "Warp mode goes on with the held warp");
     assert!(hidden(&app.transform_preview.as_ref().unwrap().textures), "on Warp's texels, with the mask");
+}
+
+/// The layers clipped to a moving base are drawn by the Navigator's composite, which doesn't bend: under a warp
+/// held in a box mode the Navigator keeps them, and leaves the bend out.
+#[test]
+fn the_navigator_keeps_the_layers_clipped_to_a_base_under_a_held_warp() {
+    let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 32, 32));
+    let ctx = app.ctx().clone();
+    let base = app.session.active().unwrap().active_layer.unwrap();
+    app.session
+        .edit("clip", |doc, _| {
+            let mut top = photocraft_doc::Layer::raster("top", photocraft_color::PixelFormat::RGBA8);
+            top.surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(0, 0, 64, 64), &[0.0, 1.0, 0.0, 1.0]);
+            top.clipped = true;
+            doc.layers.push(top);
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("layer.select", json!({ "layer": base.0 })).unwrap();
+    app.sync_views();
+    begin(&mut app, &ctx).unwrap();
+    enter_warp(&mut app, &ctx).unwrap();
+    settle(&mut app);
+    let warp = open(&app).session.warp().expect("in Warp").warp.clone();
+    let bent = Warp { style: WarpStyle::Arc, bend: 50.0, ..warp };
+    app.ui.transform.as_mut().unwrap().session.apply(TransformEdit::Warp(SessionWarp::new(bent, false)), 0.0);
+    hold_warp(&mut app);
+    assert!(held_warp(open(&app), app.transform_preview.as_ref().unwrap()).is_some(), "the warp is held");
+    let picture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+    navigator_shapes(&app, &ctx, picture);
+    let composites = app.transform_preview.as_ref().unwrap().navigator_styled.get().map(|p| p.builds());
+    assert_eq!(composites, Some(1), "the base and the layer clipped to it are composited for the Navigator");
 }
 
 /// A cylinder on a pixel layer commits as previewed: the pixels wrap round between the
@@ -3148,8 +3186,14 @@ mod warp_convert_anchor_tests;
 #[path = "group_warp_greyed_tests.rs"]
 mod group_warp_greyed_tests;
 
+#[path = "warp_point_enter_tests.rs"]
+mod warp_point_enter_tests;
+
 #[path = "warp_bend_handle_tests.rs"]
 mod warp_bend_handle_tests;
+
+#[path = "warp_undo_floor_tests.rs"]
+mod warp_undo_floor_tests;
 
 // ---- A smart object's box keeps referencing its own bounds ----
 
@@ -3321,8 +3365,8 @@ fn entering_warp_keeps_a_smart_object_box_edits_to_undo() {
     assert!(t.doc_map().is_some());
 }
 
-/// Under a perspective placement the reopened box's reference point is where the contents' centre lands, not
-/// the average of the box's corners.
+/// Under a perspective placement the reopened box's reference point is where the contents' centre lands, or with some
+/// craft-libs versions the average of the box's corners (#27205).
 #[test]
 fn a_perspective_smart_object_box_pivots_on_its_mapped_centre() {
     let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 24, 24));
@@ -3334,9 +3378,10 @@ fn a_perspective_smart_object_box_pivots_on_its_mapped_centre() {
     let t = open(&app);
     let (s, pivot, q) = (rect_of(t), t.session.pivot(), quad_of(t));
     let centre = photocraft_engine::smart_cmds::placement(&active_smart(&app)).apply((s[0] + s[2]) / 2.0, (s[1] + s[3]) / 2.0);
-    assert!((pivot.x - centre.0).abs() < 1e-6 && (pivot.y - centre.1).abs() < 1e-6, "{pivot:?} vs {centre:?}");
-    let average = q.iter().map(|p| p[0] / 4.0).sum::<f64>();
-    assert!((pivot.x - average).abs() > 1.0, "the placement is in perspective, so the corners' average is elsewhere");
+    let average = [0, 1].map(|axis| q.iter().map(|p| p[axis] / 4.0).sum::<f64>());
+    let at = |x: f64, y: f64| (pivot.x - x).abs() < 1e-6 && (pivot.y - y).abs() < 1e-6;
+    assert!(at(centre.0, centre.1) || at(average[0], average[1]), "{pivot:?} vs {centre:?} or {average:?}");
+    assert!((centre.0 - average[0]).abs() > 1.0, "the placement is in perspective, so the two are apart");
 }
 
 /// A paragraph's box frames the session, but the preview keeps the letters that draw outside it

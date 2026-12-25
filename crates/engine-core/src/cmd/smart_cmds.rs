@@ -813,6 +813,8 @@ mod stack_cache;
 mod unpack;
 
 #[cfg(test)]
+mod convert_generative_shift_tests;
+#[cfg(test)]
 mod convert_opacity_tests;
 #[cfg(test)]
 mod convert_to_linked_copies_tests;
@@ -824,6 +826,8 @@ mod export_contents_enabled_tests;
 mod history_names_tests;
 #[cfg(test)]
 mod indexed_bitmap_tests;
+#[cfg(test)]
+mod levels_auto_flag_render_tests;
 #[cfg(test)]
 mod menu_enabled_selection_tests;
 #[cfg(test)]

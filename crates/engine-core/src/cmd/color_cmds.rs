@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, Weak};
 use craft_cms::convert::CmykConverter;
 
 use craft_cms::{Builtin, ColorSpace, GamutCheck, Intent, Lut3d, Profile, SampleKind, Transform};
+use photocraft_color::convert::{CmykSpace, with_cmyk_space};
 use photocraft_color::{Color, ColorMode, PixelFormat, SampleType};
 use photocraft_doc::{DocId, Document, Duotone, Effect, Fill, FxPaint, Layer, LayerContent, TextStyles};
 use photocraft_raster::Surface;
@@ -27,10 +28,13 @@ use serde_json::{Value, json};
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
+pub use extract_channel::grayscale_keeps_one_channel;
+
 #[cfg(test)]
 mod convert_profile_fogra39_tests;
 #[cfg(test)]
 mod convert_profile_same_tests;
+mod extract_channel;
 pub mod gradient_projection;
 mod profile_dither;
 #[cfg(test)]
@@ -1250,12 +1254,25 @@ pub fn convert_surface(s: &Surface, from: ColorMode, to: PixelFormat, t: &Transf
     out
 }
 
+/// How a conversion that leaves CMYK first separates a gradient's RGB stops (#28530): with the
+/// document's own profile, or with the built-in one when it has none.
+pub struct Separation(Option<Arc<CmykSpace>>);
+
+impl Separation {
+    /// `None` when `doc` isn't CMYK or stays it: between two CMYK profiles the stops stay RGB, and the
+    /// new profile separates them.
+    pub fn leaving(doc: &Document, to: ColorMode) -> Option<Self> {
+        (doc.mode == ColorMode::Cmyk && to != ColorMode::Cmyk).then(|| Self(photocraft_compose::cmyk_space(doc)))
+    }
+}
+
 /// Converts every colour the model holds (fill, text, shape and effect colours, type styles) of
 /// `doc` from `from` to `to` through `t`, so those colours follow the pixels when `doc` is
 /// retagged. Preserved PSD blocks describing colours in the old mode no longer apply.
 pub(crate) fn convert_model_colors(doc: &mut Document, from: ColorMode, to: ColorMode, t: &Transform) {
+    let separation = Separation::leaving(doc, to);
     for l in &mut doc.layers {
-        convert_layer_colors(l, from, &mut |c| convert_color(c, from, to, t));
+        convert_layer_colors(l, from, separation.as_ref(), &mut |c| convert_color(c, from, to, t));
     }
     convert_style_colors(&mut doc.text_styles, &mut |c| convert_color(c, from, to, t));
 }
@@ -1265,10 +1282,12 @@ fn convert_color(c: &mut Color, from: ColorMode, to: ColorMode, t: &Transform) {
     photocraft_color::convert::convert_color_with_transform(c, from, to, t);
 }
 
-fn convert_fill(f: &mut Fill, from: ColorMode, cc: &mut dyn FnMut(&mut Color)) {
+fn convert_fill(f: &mut Fill, from: ColorMode, separation: Option<&Separation>, cc: &mut dyn FnMut(&mut Color)) {
     match f {
         Fill::Solid(c) => cc(c),
-        Fill::Gradient { stops, opacity_stops, interpolation, .. } => convert_gradient(stops, opacity_stops, interpolation.as_deref_mut(), from, cc),
+        Fill::Gradient { stops, opacity_stops, interpolation, .. } => {
+            convert_gradient(stops, opacity_stops, interpolation.as_deref_mut(), from, separation, cc);
+        }
         Fill::Pattern { .. } => {}
     }
 }
@@ -1281,12 +1300,14 @@ fn convert_fill(f: &mut Fill, from: ColorMode, cc: &mut dyn FnMut(&mut Color)) {
 ///
 /// `from` is the document's old mode, the only one `cc` converts. Kept stops in another model
 /// (Lab stops of a method other than Classic, which bake into stops in `from`) are first brought
-/// into `from` as baking reads them, so the rendered stops baked again are converted too.
+/// into `from` as baking reads them, so the rendered stops baked again are converted too. A gradient
+/// that a CMYK document renders from RGB stops is brought into its inks by `separation`.
 fn convert_gradient(
     stops: &mut Vec<(f32, Color)>,
     opacity: &[(f32, f32)],
     source: Option<&mut photocraft_doc::effects::GradientInterpolation>,
     from: ColorMode,
+    separation: Option<&Separation>,
     cc: &mut dyn FnMut(&mut Color),
 ) {
     let Some(source) = source else {
@@ -1294,7 +1315,7 @@ fn convert_gradient(
         return;
     };
     let baked = photocraft_io::gradient_bake::interpolation_matches(source, stops, opacity);
-    convert_gradient_source(source, baked, stops.iter().any(|s| s.1.mode == from), from, cc);
+    convert_gradient_source(source, baked, stops.iter().any(|s| s.1.mode == from), from, separation, cc);
     if baked {
         *stops = photocraft_io::gradient_bake::bake_interpolation(source);
     } else {
@@ -1308,17 +1329,20 @@ fn convert_gradient_source(
     baked: bool,
     rendered_in_from: bool,
     from: ColorMode,
+    separation: Option<&Separation>,
     cc: &mut dyn FnMut(&mut Color),
 ) {
-    if baked && rendered_in_from {
-        source.stops.iter_mut().filter(|s| s.1.mode != from).for_each(|s| s.1 = s.1.in_mode(from));
+    // Stops rendered in `from` were converted with the built-in profile, whatever the document's is.
+    let space = if rendered_in_from { None } else { separation.and_then(|s| s.0.as_ref()) };
+    if baked && (rendered_in_from || separation.is_some()) {
+        with_cmyk_space(space, || source.stops.iter_mut().filter(|s| s.1.mode != from).for_each(|s| s.1 = s.1.in_mode(from)));
     }
     source.stops.iter_mut().for_each(|s| cc(&mut s.1));
 }
 
 /// Applies `cc` to every colour value of `l` (fill, text, shape and effect colours), recursing
 /// into groups. `from` is the mode whose colours `cc` converts.
-fn convert_layer_colors(l: &mut Layer, from: ColorMode, cc: &mut dyn FnMut(&mut Color)) {
+fn convert_layer_colors(l: &mut Layer, from: ColorMode, separation: Option<&Separation>, cc: &mut dyn FnMut(&mut Color)) {
     let mut touched_fx = false;
     for e in &mut l.effects.items {
         touched_fx = true;
@@ -1327,12 +1351,12 @@ fn convert_layer_colors(l: &mut Layer, from: ColorMode, cc: &mut dyn FnMut(&mut 
             Effect::OuterGlow(g) | Effect::InnerGlow(g) => paint_colors(&mut g.paint, cc),
             Effect::Stroke(s) => match &mut s.paint {
                 // A recorded Method keeps the gradient's editable stops too (#16766), as an overlay's.
-                FxPaint::Gradient(g) => convert_gradient(&mut g.stops, &g.opacity_stops, s.fill.interpolation.as_mut(), from, cc),
+                FxPaint::Gradient(g) => convert_gradient(&mut g.stops, &g.opacity_stops, s.fill.interpolation.as_mut(), from, separation, cc),
                 paint => paint_colors(paint, cc),
             },
             Effect::ColorOverlay { color, .. } => cc(color),
             Effect::GradientOverlay { gradient, interpolation, .. } => {
-                convert_gradient(&mut gradient.stops, &gradient.opacity_stops, interpolation.as_mut(), from, cc);
+                convert_gradient(&mut gradient.stops, &gradient.opacity_stops, interpolation.as_mut(), from, separation, cc);
             }
             Effect::Satin(s) => cc(&mut s.color),
             Effect::BevelEmboss(b) => {
@@ -1344,7 +1368,7 @@ fn convert_layer_colors(l: &mut Layer, from: ColorMode, cc: &mut dyn FnMut(&mut 
     }
     let _ = touched_fx;
     match &mut l.content {
-        LayerContent::Fill(f) => convert_fill(f, from, cc),
+        LayerContent::Fill(f) => convert_fill(f, from, separation, cc),
         LayerContent::Text(tx) => {
             cc(&mut tx.color);
             for r in &mut tx.runs {
@@ -1353,15 +1377,15 @@ fn convert_layer_colors(l: &mut Layer, from: ColorMode, cc: &mut dyn FnMut(&mut 
         }
         LayerContent::Shape(sh) => {
             if let Some(f) = &mut sh.fill {
-                convert_fill(f, from, cc);
+                convert_fill(f, from, separation, cc);
             }
             if let Some(s) = &mut sh.stroke {
-                convert_fill(&mut s.paint, from, cc);
+                convert_fill(&mut s.paint, from, separation, cc);
             }
         }
         LayerContent::Group(g) => {
             for c in &mut g.children {
-                convert_layer_colors(c, from, cc);
+                convert_layer_colors(c, from, separation, cc);
             }
         }
         _ => {}
@@ -1444,7 +1468,7 @@ fn ink_duotone(doc: &mut Document) {
     let Some(d) = doc.duotone.take_if(|d| !d.inks.is_empty()) else { return };
     crate::image_cmds::for_each_surface(&mut doc.layers, false, &mut |surf, _| *surf = ink_surface(surf, &d));
     for l in &mut doc.layers {
-        convert_layer_colors(l, ColorMode::Duotone, &mut |c| {
+        convert_layer_colors(l, ColorMode::Duotone, None, &mut |c| {
             if matches!(c.mode, ColorMode::Grayscale | ColorMode::Duotone) {
                 let [r, g, b] = d.render(c.c[0]);
                 *c = Color::rgba(r, g, b, c.alpha);
@@ -1592,6 +1616,13 @@ pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value
     // in, not in the mode's built-in default (#14224). A tagged one converts from its embedded
     // profile, so no working space is read for it.
     let untagged = s.color().document_profile(doc);
+    // One active channel is kept as the grey picture (#29064).
+    if mode == ColorMode::Grayscale
+        && let Some(source) = s.active().and_then(extract_channel::source)
+    {
+        crate::image_cmds::mode_change_flatten(p, "image.mode.grayscale")?;
+        return extract_channel::run(s, source, &untagged, &dst, intent, bpc);
+    }
     let label = mode_step_label(mode);
     if preserve_indexed_rgb {
         s.edit(label, |doc, _| {
@@ -2035,6 +2066,14 @@ fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let (id, doc) = (st.doc.id, st.doc.clone());
     let name = p.get("profile").and_then(Value::as_str).unwrap_or("working-cmyk").to_string();
+    // An automation gate means the caller only holds directory capabilities, which do not cover a
+    // working space stored as a profile file (as in `convert_mode`).
+    if s.authorize.is_some() && s.color().working_reads_file(Some(&name), ColorMode::Cmyk) {
+        return Err(EngineError::Other(format!(
+            "the working space in Color Settings is a profile file, which automation can't read; pass a built-in `profile` (for example `{}`)",
+            Builtin::CoatedCmyk.id()
+        )));
+    }
     let profile = s.color().resolve(&name, Some(&doc), Some(ColorMode::Cmyk))?;
     let intent = intent_param(p)?;
     let setup = ProofSetup {
@@ -2047,6 +2086,8 @@ fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let pv = s.color_mut().proof_mut(id);
     pv.setup = setup.clone();
+    // Choosing a proof condition shows it, as the fixed presets do.
+    pv.enabled = true;
     Ok(
         json!({ "profile": setup.profile.description, "intent": setup.intent.id(), "bpc": setup.bpc, "simulatePaper": setup.simulate_paper, "proofColors": pv.enabled }),
     )
@@ -2559,7 +2600,7 @@ mod tests {
         s.execute("view.proofSetup", json!({"profile": "coated-cmyk", "intent": "perceptual", "simulatePaper": true})).unwrap();
         let pv = s.color().proof(id);
         assert_eq!((pv.setup.intent, pv.setup.simulate_paper), (Intent::Perceptual, true));
-        s.execute("view.proofColors", json!({})).unwrap();
+        s.execute("view.proofColors", json!({"on": true})).unwrap();
         assert!(s.color().proof(id).enabled);
         let d = doc(&s).clone();
         let t = s.color().display_transform(&d).unwrap();
@@ -2932,3 +2973,6 @@ mod convert_profile_bitmap_tests;
 
 #[cfg(test)]
 mod convert_profile_adjustment_tests;
+
+#[cfg(test)]
+mod extract_channel_tests;

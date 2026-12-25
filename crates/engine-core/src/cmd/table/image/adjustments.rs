@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         (
             "levels",
             "Levels…",
-            r##"{"inBlack":0..253=0,"gamma":0.01..9.99=1,"inWhite":2..255=255,"outBlack":0..255=0,"outWhite":0..255=255,"red":json,"green":json,"blue":json,"gray":json,"cyan":json,"magenta":json,"yellow":json,"black":json,"lightness":json,"a":json,"b":json,"eyedropper":json} (top level = composite; per channel {"inBlack","gamma","inWhite","outBlack","outWhite"} under red/green/blue, gray, cyan/magenta/yellow/black or lightness/a/b; eyedropper = the dialog's Set Black/Neutral Gray/White Point picker {"point":"black|gray|white","at":[x,y],"size":1..101=1} or {"point",…,"color":[r,g,b] 0..1}: black/white set each channel's input black/white to the sample, gray each channel's gamma so the sample turns neutral at its luma; colour composites: RGB and Grayscale (no gray); Image adjustments targeting a mask, alpha or Quick Mask sample that gray plane in any document mode, applied over the given levels)"##,
+            r##"{"inBlack":0..253=0,"gamma":0.01..9.99=1,"inWhite":2..255=255,"outBlack":0..255=0,"outWhite":0..255=255,"red":json,"green":json,"blue":json,"gray":json,"cyan":json,"magenta":json,"yellow":json,"black":json,"lightness":json,"a":json,"b":json,"eyedropper":json} (top level = composite; per channel {"inBlack","gamma","inWhite","outBlack","outWhite"} under red/green/blue, gray, cyan/magenta/yellow/black or lightness/a/b; eyedropper = the dialog's Set Black/Neutral Gray/White Point picker {"point":"black|gray|white","at":[x,y],"size":1..101=1,"zoom":f64? (the view zoom the averaged box follows, as in document.sampleColor)} or {"point",…,"color":[r,g,b] 0..1}: black/white set each channel's input black/white to the sample, gray each channel's gamma so the sample turns neutral at its luma; colour composites: RGB, CMYK (the cyan, magenta and yellow rows from the sampled inks; the black ink row stays, and a target without the cyan, magenta and yellow inks is refused), Grayscale (no gray) and Lab (no gray; the Lightness row from the stored Lightness, the a and b rows stay, and a target without Lightness is refused); Image adjustments targeting a mask, alpha or Quick Mask sample that gray plane in any document mode, applied over the given levels)"##,
         ),
         (
             "curves",
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
         (
             "colorBalance",
             "Color Balance…",
-            r##"{"shadows":json,"midtones":json,"highlights":json,"preserveLuminosity":bool=true} (each tone [cyan-red, magenta-green, yellow-blue] in -100..100)"##,
+            r##"{"shadows":json,"midtones":json,"highlights":json,"preserveLuminosity":bool=true} (each tone [cyan-red, magenta-green, yellow-blue] in -100..100; new layers default Preserve Luminosity to the last session choice, except when an Action or batch plays back, where it is checked)"##,
         ),
         (
             "blackWhite",
@@ -132,6 +132,20 @@ pub fn specs() -> Vec<CommandSpec> {
                         _ => Ok(()),
                     }
                 },
+                // Black & White is made in RGB only (#25553, #26584): greyed and refused in CMYK, Grayscale, Lab, Indexed
+                // Color, Bitmap and Multichannel. Duotone keeps today's behaviour (not measured).
+                "blackWhite" => |s| {
+                    has_doc(s)?;
+                    match doc_mode(s) {
+                        ColorMode::Cmyk => Err("not available in CMYK mode".into()),
+                        ColorMode::Grayscale => Err("not available in Grayscale mode".into()),
+                        ColorMode::Lab => Err("not available in Lab mode".into()),
+                        ColorMode::Indexed => Err("not available in Indexed Color mode".into()),
+                        ColorMode::Bitmap => Err("not available in Bitmap mode".into()),
+                        ColorMode::Multichannel => Err("not available in Multichannel mode".into()),
+                        _ => Ok(()),
+                    }
+                },
                 // Color Balance needs colour channels: greyed in Grayscale, refused in Indexed, Bitmap and Multichannel (#25598).
                 "colorBalance" => |s| {
                     has_doc(s)?;
@@ -166,6 +180,20 @@ pub fn specs() -> Vec<CommandSpec> {
                     match doc_mode(s) {
                         ColorMode::Grayscale => Err("not available in Grayscale mode".into()),
                         ColorMode::Lab => Err("not available in Lab mode".into()),
+                        _ => Ok(()),
+                    }
+                },
+                // Hue/Saturation is refused in Grayscale, Bitmap, Indexed and Multichannel (#25661). 32-bit Grayscale
+                // keeps today's behaviour (not measured), as Image > Adjustments > Hue/Saturation does.
+                "hueSaturation" => |s| {
+                    has_doc(s)?;
+                    match doc_mode(s) {
+                        ColorMode::Grayscale if s.active().is_some_and(|d| d.doc.depth != photocraft_color::SampleType::F32) => {
+                            Err("not available in Grayscale mode".into())
+                        }
+                        ColorMode::Bitmap => Err("not available in Bitmap mode".into()),
+                        ColorMode::Indexed => Err("not available in Indexed Color mode".into()),
+                        ColorMode::Multichannel => Err("not available in Multichannel mode".into()),
                         _ => Ok(()),
                     }
                 },
@@ -304,6 +332,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     q
                 });
+                let picked = eyedropped.is_some();
                 let adj = match eyedropped {
                     Some(adj) => adj,
                     None => {
@@ -334,10 +363,25 @@ pub fn specs() -> Vec<CommandSpec> {
                 let adj = if matches!(kind.as_str(), "levels" | "curves")
                     && let Some(colors) = crate::color_channels::target(s, p)?
                 {
-                    crate::color_channels::tone_adjustment(&kind, p, adj, doc_mode(s), colors)?
+                    if picked && doc_mode(s) == ColorMode::Lab {
+                        // A Lab colour set reads its rows from named records (#25748): name the Lightness
+                        // row the pick set, and keep the given combined record.
+                        let tone = crate::adjust_params::lab_set_pick_params(s, &kind, p, &adj, colors)?;
+                        let adj = crate::adjust_params::from_command_params(&kind, &tone, None, adjust_mode(s, p))?;
+                        crate::color_channels::tone_adjustment(&kind, &tone, adj, doc_mode(s), colors)?
+                    } else {
+                        if picked && doc_mode(s) == ColorMode::Cmyk {
+                            // The CMYK points write the cyan, magenta and yellow rows only (#25748).
+                            crate::adjust_params::check_cmyk_pick_target(colors)?;
+                        }
+                        crate::color_channels::tone_adjustment(&kind, p, adj, doc_mode(s), colors)?
+                    }
                 } else {
                     adj
                 };
+                // Only an explicit, successful Color Balance operation changes the shared choice. Dialogs
+                // send this checkbox even when all tones are neutral.
+                let color_balance_choice = if kind == "colorBalance" { p.get("preserveLuminosity").and_then(Value::as_bool) } else { None };
                 // A neutral Color Balance on a pixel layer leaves History and Redo alone.
                 // Action playback and isolated targets keep their ordinary edit path.
                 if matches!(&adj, photocraft_doc::Adjustment::ColorBalance { shadows, midtones, highlights, .. }
@@ -350,6 +394,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let doc = &s.active().ok_or(crate::EngineError::NoDocument)?.doc;
                     crate::cmd::check_pixels_unlocked(doc, id)?;
                     if matches!(doc.layer(id).map(|layer| &layer.content), Some(photocraft_doc::LayerContent::Raster(_))) {
+                        if let Some(choice) = color_balance_choice {
+                            s.edit_state.color_balance_preserve_luminosity = Some(choice);
+                        }
                         return Ok(Value::Null);
                     }
                 }
@@ -364,11 +411,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 // A smart object records the adjustment as a smart filter (Photoshop), which
                 // re-runs from the source instead of baking into a copy of the pixels.
                 // The filter takes the layer name ("Color and vibrance"), while pixels keep "Vibrance".
-                if crate::adjust_cmds::adjust_as_smart_filter(s, &kind, adj.layer_label(), recorded.as_ref().unwrap_or(p))? {
-                    return Ok(crate::adjust_params::with_warnings(Value::Null, warnings));
-                }
                 let label = adj.label().to_string();
-                Ok(crate::adjust_params::with_warnings(destructive_adjust(s, &label, adj, p)?, warnings))
+                let result = if crate::adjust_cmds::adjust_as_smart_filter(s, &kind, adj.layer_label(), recorded.as_ref().unwrap_or(p))? {
+                    Value::Null
+                } else {
+                    destructive_adjust(s, &label, adj, p)?
+                };
+                if let Some(choice) = color_balance_choice {
+                    s.edit_state.color_balance_preserve_luminosity = Some(choice);
+                }
+                Ok(crate::adjust_params::with_warnings(result, warnings))
             },
             journal: true,
         });
@@ -462,6 +514,10 @@ mod channel_mixer_layer_modes_tests;
 #[cfg(test)]
 #[path = "../../exposure_layer_mode_refusal_tests.rs"]
 mod exposure_layer_mode_refusal_tests;
+
+#[cfg(test)]
+#[path = "../../black_white_layer_modes_tests.rs"]
+mod black_white_layer_modes_tests;
 
 #[cfg(test)]
 #[path = "../../levels_layer_bitmap_tests.rs"]

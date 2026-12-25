@@ -9,7 +9,7 @@ use craft::ui::layout::{CellAlign, GridFit};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::Menu;
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::runtime::env::{Env, Label, UnitWords, Word, WordRows, WordsOverride, with_env};
+use craft::ui::runtime::env::{Env, Label, UnitWords, Units, Word, WordRows, WordsOverride, with_env};
 use egui::Ui;
 use photocraft_engine::color_cmds::ColorExt;
 use photocraft_engine::prefs::{Unit, UnitsAndRulers};
@@ -77,14 +77,8 @@ fn pointer_cmyk_sample(app: &mut PhotocraftApp, (x, y): (i32, i32)) -> Option<[f
     value
 }
 
-/// The Info panel's W and H for a size of `wh` px (the selection's or the pending crop frame's):
-/// both go through the ruler unit's formatter at `dpi`, percent of the document's `extent`.
-pub(crate) fn wh_readout(ur: &UnitsAndRulers, dpi: f64, extent: [f64; 2], wh: [f64; 2]) -> [String; 2] {
-    [ur.format(wh[0], dpi, extent[0]), ur.format(wh[1], dpi, extent[1])]
-}
-
-/// A position in the Info panel uses fixed decimals and marks percentages.
-fn position_readout(units: &UnitsAndRulers, px: f64, dpi: f64, extent: f64) -> Label {
+/// Positions and sizes in the Info panel use fixed decimals and mark percentages.
+fn unit_readout(units: &UnitsAndRulers, px: f64, dpi: f64, extent: f64) -> Label {
     let unit = units.rulers;
     let decimals = if unit == Unit::Millimeters { 1 } else { unit.decimals() };
     let value = unit.from_px(px, dpi, extent, units.point_size.per_inch());
@@ -269,6 +263,11 @@ fn classic_gradient_measure(app: &PhotocraftApp, from: [f64; 2], to: [f64; 2]) -
     InfoMeasure::move_drag([number(dx, 0), number(dy, 0)], format!("{}°", number(angle, 1)), number(dx.hypot(dy), 2))
 }
 
+/// Whether the selected Eyedropper holds a press that samples. Its temporary use with Alt was not measured.
+pub(crate) fn eyedropper_samples(app: &PhotocraftApp) -> bool {
+    app.ui.tool == crate::state::Tool::Eyedropper && app.canvas_tools.eyedropper.sampling_on(app.ctx()).is_some()
+}
+
 /// What the Info panel shows now: the colour under the pointer (RGB and CMYK, or one K row in Quick Mask), its
 /// position, the selection's or pending crop frame's size (with the Ruler tool, a drawn ruler's point and size), the
 /// document size and the Color Sampler `samplers`. A guide being dragged (#5728) shows its position on its own axis
@@ -295,14 +294,16 @@ pub(crate) fn readings<'a>(app: &mut PhotocraftApp, samplers: &'a [(SamplerReado
         Some(GradientReadout::Live { start }) => Some(*start),
         None => hover_pixel(app),
     };
-    let rgba = pointer.and_then(|p| pointer_sample(app, p));
+    // While the Eyedropper samples, the colour cells are empty and X and Y still follow the pointer (#27175).
+    let sampled = pointer.filter(|_| !eyedropper_samples(app));
+    let rgba = sampled.and_then(|p| pointer_sample(app, p));
     // Indexed Color: an Idx row under R / G / B, blank off the canvas like them (#17538).
     let indexed = app.session.active().is_some_and(|st| st.doc.mode == photocraft_doc::ColorMode::Indexed && st.doc.color_table.is_some());
-    let index = indexed.then(|| pointer.and_then(|p| pointer_index(app, p)));
+    let index = indexed.then(|| sampled.and_then(|p| pointer_index(app, p)));
     let color = if in_quick_mask {
         // First readout: the Quick Mask channel as K. Second readout (CMYK) stays the composite under the
         // pointer, as today (*not measured* for Quick Mask).
-        match pointer.and_then(|p| quick_mask_k(app, p)) {
+        match sampled.and_then(|p| quick_mask_k(app, p)) {
             Some(k) => {
                 let cmyk = match rgba {
                     Some(c) => pointer_cmyk(app, pointer, c, cmyk_space.as_ref(), working_cmyk),
@@ -320,7 +321,7 @@ pub(crate) fn readings<'a>(app: &mut PhotocraftApp, samplers: &'a [(SamplerReado
         })
     };
     // Measured from the rulers' zero point (#2955).
-    let at = |axis: usize, px: f64| position_readout(&units, px - origin[axis], dpi, extent[axis]);
+    let at = |axis: usize, px: f64| unit_readout(&units, px - origin[axis], dpi, extent[axis]);
     let position = match (&ruler, guide) {
         (Some(r), _) => Some([at(0, r.point[0]), at(1, r.point[1])]),
         (None, Some(g)) if g.along == craft::behavior::Axis::Y => Some([at(0, g.position), Label::Empty]),
@@ -334,7 +335,7 @@ pub(crate) fn readings<'a>(app: &mut PhotocraftApp, samplers: &'a [(SamplerReado
         Some(GradientReadout::Classic { from, to }) => Some(classic_gradient_measure(app, from, to)),
         _ => ruler.map(|r| r.measure),
     };
-    let extent_labels = wh.map(|s| wh_readout(&units, dpi, extent, s).map(Label::from));
+    let extent_labels = wh.map(|[w, h]| [unit_readout(&units, w, dpi, extent[0]), unit_readout(&units, h, dpi, extent[1])]);
     InfoReadings::new()
         .color(color)
         .position(position)
@@ -376,7 +377,7 @@ pub(crate) fn sampler_rows(app: &mut PhotocraftApp) -> Vec<(SamplerReadout, [Lab
             let number = usize::try_from(s["number"].as_i64().unwrap_or(0)).unwrap_or(0);
             // The point sits on its pixel's centre (#11725); the row names the pixel, as the pointer row does.
             let (x, y) = (at.0.floor(), at.1.floor());
-            let labels = [position_readout(units, x, dpi, f64::from(size.width)), position_readout(units, y, dpi, f64::from(size.height))];
+            let labels = [unit_readout(units, x, dpi, f64::from(size.width)), unit_readout(units, y, dpi, f64::from(size.height))];
             Some((SamplerReadout::from_values(number, [x as i64, y as i64], rgb, cmyk), labels))
         })
         .collect()
@@ -399,6 +400,11 @@ pub(crate) fn hint(app: &PhotocraftApp) -> Option<Label> {
     (tool_color_picker_open(app) || fill_pick).then(|| Label::from(tl!("Click image to choose new color")))
 }
 
+/// One size of the Document Sizes line: zero reads "0 bytes", as the status bar writes it, and any other size is compact.
+fn document_size_text(units: &Units, bytes: u64) -> String {
+    if bytes == 0 { units.file_size(bytes) } else { super::chrome_ui::fmt_bytes(bytes) }
+}
+
 /// Photoshop's Info panel: colour under the pointer (RGB and CMYK, or one K row in Quick Mask), position, selection size,
 /// and the hint line.
 pub(super) fn info_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
@@ -406,7 +412,8 @@ pub(super) fn info_panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let samplers = sampler_rows(app);
     let readings = readings(app, &samplers);
     let has_document = readings.document.is_some();
-    let sizes = super::chrome_ui::status_values(app).document_sizes.map(|(flat, layered)| [flat, layered].map(super::chrome_ui::fmt_bytes));
+    let format = Env::of(ui).units();
+    let sizes = super::chrome_ui::status_values(app).document_sizes.map(|(flat, layered)| [flat, layered].map(|bytes| document_size_text(&format, bytes)));
     let units = [Unit::Pixels, Unit::Inches, Unit::Centimeters, Unit::Millimeters, Unit::Points, Unit::Picas, Unit::Percent];
     let current = app.session.prefs().units_and_rulers.rulers;
     // Use the reference application's English spellings only in the Info panel.
@@ -807,6 +814,7 @@ fn tool_hint(app: &PhotocraftApp, ui: &mut egui::Ui, has_document: bool) {
             }
         }
         crate::state::Tool::PolygonLasso => [Some(polygon_lasso_hint()), None],
+        crate::state::Tool::MagicWand => [Some(magic_wand_hint()), None],
         crate::state::Tool::MagneticLasso => {
             let outline_open = app.canvas_tools.selection.magnetic.outline().is_some();
             crate::magnetic_lasso_ui::info_hint(pointer::mods(ui.ctx()), outline_open)
@@ -838,6 +846,15 @@ fn tool_hint(app: &PhotocraftApp, ui: &mut egui::Ui, has_document: bool) {
         if let Some(second) = second {
             Text::new(second).show(ui);
         }
+    }
+}
+
+/// The Magic Wand's one-line hint: what a click and a drag do, and that the modifier keys add options.
+fn magic_wand_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tl!("Click to select neighboring pixels of a similar color, or drag a selection outline to move it; Shift, Option and Command add options.")
+    } else {
+        tl!("Click to select neighboring pixels of a similar color, or drag a selection outline to move it; Shift, Alt and Ctrl add options.")
     }
 }
 
@@ -893,6 +910,10 @@ mod info_zoom_hint_limits_tests;
 #[cfg(test)]
 #[path = "../info_temporary_hand_hint_tests.rs"]
 mod info_temporary_hand_hint_tests;
+
+#[cfg(test)]
+#[path = "info_magic_wand_hint_tests.rs"]
+mod info_magic_wand_hint_tests;
 
 #[cfg(test)]
 #[path = "info_type_hint_tests.rs"]
@@ -996,17 +1017,19 @@ mod tests {
         let pos = r.position.expect("hovered position");
         assert!(pos[0].as_str().starts_with("20") && pos[1].as_str().starts_with("30"), "got {pos:?}");
 
-        // Dragging the Eyedropper into the blue half keeps updating the Info readout.
+        // Dragging the Eyedropper into the blue half moves the position and leaves the colour cells empty (#27175).
         app.ui.tool = Tool::Eyedropper;
         step(&mut app, vec![Event::PointerButton { pos: pos2(20.5, 30.5), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         step(&mut app, vec![Event::PointerMoved(pos2(75.5, 40.5))]);
         let r = readings(&mut app, &[]);
-        assert_eq!(r.color.map(|c| c.rgb), Some([0, 0, 255]), "dragged blue pixel");
+        assert_eq!(r.color, None, "no colour while the button is held");
         let pos = r.position.expect("dragged position");
         assert!(pos[0].as_str().starts_with("75") && pos[1].as_str().starts_with("40"), "got {pos:?}");
 
-        // Releasing and leaving the canvas clears the readings.
+        // Releasing brings the colour back, and leaving the canvas clears the readings.
         step(&mut app, vec![Event::PointerButton { pos: pos2(75.5, 40.5), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        step(&mut app, Vec::new());
+        assert_eq!(readings(&mut app, &[]).color.map(|c| c.rgb), Some([0, 0, 255]), "released on a blue pixel");
         step(&mut app, vec![Event::PointerGone]);
         let r = readings(&mut app, &[]);
         assert_eq!(r.color, None, "cleared after leaving canvas");
@@ -1037,3 +1060,7 @@ mod info_quick_mask_tests;
 #[cfg(test)]
 #[path = "../info_indexed_idx_tests.rs"]
 mod info_indexed_idx_tests;
+
+#[cfg(test)]
+#[path = "../info_eyedropper_drag_readout_tests.rs"]
+mod info_eyedropper_drag_readout_tests;

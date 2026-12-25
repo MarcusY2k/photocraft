@@ -30,6 +30,10 @@ impl PhotocraftApp {
             self.ui.status_error = true;
             return Err(EngineError::Other(why));
         }
+        // Selecting a layer, also the one already active, shows its own values in the type controls again (#31404).
+        if id == "layer.select" {
+            self.ui.chosen_type_preset = None;
+        }
         let mut params = match id {
             "select.findLayers" => crate::layer_filter_ui::find::params_for_run(self, params),
             crate::layer_filter_ui::selected::ISOLATE => crate::layer_filter_ui::selected::params_for_run(self, params),
@@ -66,6 +70,10 @@ impl PhotocraftApp {
             let next = photocraft_engine::brush_key_cmds::hardness_step(self.session.tools.brush.hardness, id == "tools.increaseBrushHardness");
             return self.run_command_typed("tools.setBrush", json!({"hardness": next}));
         }
+        // Under a filter that deselects what it hides, the layer steps go to the listed rows (#27780).
+        if let Some(result) = crate::layer_filter_ui::nav::intercept(self, id, &params) {
+            return result;
+        }
         if let Some(result) = crate::delete_group_alert::intercept(self, id, &params) {
             return result.map_err(EngineError::Other);
         }
@@ -91,7 +99,9 @@ impl PhotocraftApp {
         let extension = (id == "image.canvasSize").then(|| crate::sizing::canvas_extension_of_params(&params));
         let journal_from = self.session.journal.len();
         let adjustment_notice = self.adjustment_warning_label(id, &params);
+        let selected = crate::layer_filter_ui::settle::before_command(self, id, &params);
         let result = self.run_command_typed_with_target(id, params, target);
+        crate::layer_filter_ui::settle::after_command(self, selected, result.is_ok());
         // A run from an action, a script or the control channel updates the dialog it skipped (#14209).
         if result.is_ok() {
             crate::filter_dialog::remember_runs(self, journal_from);
@@ -298,9 +308,20 @@ impl PhotocraftApp {
             crate::layer_filter_ui::per_document::follow_document(self);
             self.session.listed_layers = crate::layer_filter_ui::listed_layers(self);
         }
+        // A close here follows the layout as it is now, also when an earlier request of the same control drain,
+        // or an earlier step of an action, rearranged the windows without a sync in between.
+        self.refresh_neighbour_closes();
         self.run_depth += 1;
         let r = self.run_command_at_depth(id, params, target);
         self.run_depth -= 1;
+        // A preset saved with Include Pattern was picked: its pattern is the Pattern Stamp's again, if the library still
+        // has it. Another tool leaves the Pattern Stamp's choice alone (#28230).
+        if let Some(pattern) = self.session.tools.picked_pattern.take()
+            && self.ui.tool == state::Tool::PatternStamp
+            && self.session.patterns.items.iter().any(|p| p.id == pattern)
+        {
+            self.ui.tool_options.pattern_stamp_pattern = Some(pattern);
+        }
         if all_layers {
             // A refused command did not take them; the next one is not limited by them.
             self.session.listed_layers = None;
@@ -389,6 +410,21 @@ impl PhotocraftApp {
         // A copy of a layer still being edited would keep its provisional "Layer N" name (#12047).
         if id == "layer.duplicate" {
             crate::type_tool::commit_before_reading(self);
+        }
+        // The clipboard commands read the document's pixels, and the reference application
+        // greys them while a Free Transform box is open rather than committing the box and
+        // copying (#12876): Cut, Copy and Copy Merged do nothing, the box stays as it was and
+        // the clipboard keeps what it held. Committing first would put the transform in History
+        // for a command the user did not ask to run. Automation and an action's step hear that
+        // nothing was copied: they see no greyed menu item, and their next Paste would read what
+        // the clipboard held before.
+        if transform_tool::holds_clipboard(self, id) {
+            let by_hand =
+                !self.automation_input && !self.programmatic_playback && !self.control_invoked && self.session.authorize.is_none() && self.run_depth == 1;
+            if !by_hand {
+                return Err(EngineError::Other(tl!("Commit or cancel the transform first").into()));
+            }
+            return Ok(Value::Null);
         }
         // A new layer while Free Transform is open applies the transform first, as Photoshop does
         // (#5667): History reads the transform (or Place Embedded), then New Layer. Only for a
@@ -514,6 +550,8 @@ impl PhotocraftApp {
             self.session.edit_prefs(|prefs| prefs.script_events.enabled = false);
         }
         // Long commands become background jobs when enabled (`jobs_ui`); the rest run inline.
+        // The colour handoff (#28363) and History moves can end a shown mask and leave the panel's own target on it; see `end_mask_target_with_view`.
+        let viewed_mask = self.mask_viewed_before(id, &params);
         let params = self.with_mask_target(id, params);
         let params = vector_ui::with_active_path(self, id, params);
         let path_mask = vector_ui::takes_path_mask(id) && params.get("path").is_some_and(|v| !v.is_null());
@@ -561,6 +599,7 @@ impl PhotocraftApp {
         }
         let creates_adjustment_or_fill = id.starts_with("layer.newAdjustmentLayer.") || id.starts_with("layer.newFillLayer.");
         self.sync_command_side_effects(id, &r, creates_active_mask, creates_active_vector_mask, creates_adjustment_or_fill, path_mask);
+        self.end_mask_target_with_view(viewed_mask, r.is_ok());
         self.perf.last_command = id.to_string();
         self.perf.command_ms = gpu_canvas::now_ms() - t0;
         if self.run_depth == 1 {
@@ -639,6 +678,13 @@ impl PhotocraftApp {
         if id == "type.loadDefaultTypeStyles" {
             self.ui.status = loaded_type_styles_status(reply);
             self.ui.status_error = false;
+        }
+        // The preset is applied but its shape is gone: the message stays until the next command that succeeds.
+        if id == "tool.presets.select"
+            && let Some(warning) = reply["warning"].as_str()
+        {
+            self.ui.status = warning.to_owned();
+            self.ui.status_error = true;
         }
     }
 
@@ -734,6 +780,11 @@ impl PhotocraftApp {
             self.ui.mask_target = true;
             self.ui.vector_mask_target = false;
             self.target_mask_over_colour_rows();
+            // Redo targets the mask again, as adding it does (#31478). An alpha channel or Quick Mask that stayed
+            // the target stays it on redo too.
+            if self.layer_mask_targeted() {
+                photocraft_engine::channel_cmds::target_layer_mask_on_redo(&mut self.session);
+            }
         }
         if result.is_ok() && creates_active_vector_mask {
             // Likewise a new vector mask (#4728): Properties shows its Density and Feather, and a
@@ -865,6 +916,18 @@ impl PhotocraftApp {
         self.ui.document_show.defaults.canvas_guides = on;
     }
 
+    /// Tell the session which documents keep the neighbouring-tab choice when they close: the ones in floating
+    /// windows or arranged panes.
+    fn refresh_neighbour_closes(&mut self) {
+        let windows = &self.ui.document_windows;
+        let panes = windows.arrangement.is_some() && windows.docked.len() > 1;
+        let mut apart: Vec<DocId> = windows.floating.iter().flat_map(|(group, _)| group.documents.iter().map(|key| key.doc)).collect();
+        if panes {
+            apart.extend(windows.docked.iter().flat_map(|group| group.documents.iter().map(|key| key.doc)));
+        }
+        self.session.set_neighbour_close_documents(apart);
+    }
+
     /// Bring the shell's per-document state back in line with the engine's open documents, after
     /// a command may have opened, closed or reordered them: tool work in progress that belongs to
     /// another document or tool is cancelled, each view and window follows its document to its new
@@ -986,6 +1049,7 @@ impl PhotocraftApp {
         self.canvases.retain(|(doc, _), _| ids.contains(doc));
         self.raster_logs.retain(|(doc, _), _| ids.contains(doc));
         self.navigator_textures.retain(|doc, _| ids.contains(doc));
+        canvas::crop_past_canvas::drop_stale(self);
         // Closing a document cancels its page work; its GPU pages go with `retain_gpu_documents`.
         self.streams.retain(|doc, _| ids.contains(doc));
         // A parameter dialog holds a target in a document that has left the session: it closes with it.
@@ -998,6 +1062,7 @@ impl PhotocraftApp {
             crate::dialogs::cancel_for_closed(self, &ctx, &closed);
         }
         self.view_docs = ids;
+        self.refresh_neighbour_closes();
         self.sync_mask_targets();
         // With no document left, no canvas paints the Levels clipping display to drop its cache.
         if self.session.documents().is_empty() {
@@ -1038,9 +1103,10 @@ fn loaded_type_styles_status(reply: &Value) -> String {
 }
 
 /// The status line of a failed command run: the refusal in the interface language (see [`translated_refusal`], which
-/// leaves out the engine's wrapper), and any other error as the engine gave it.
+/// leaves out the engine's wrapper), and any other error as the engine gave it, but for the wrapper of a Revert
+/// refusal: a file found missing when Revert runs gives its reason alone (#30124).
 pub(crate) fn refusal_status(error: &str) -> String {
-    translated_refusal(error).unwrap_or_else(|| error.to_string())
+    translated_refusal(error).unwrap_or_else(|| error.replacen("command `file.revert` is not available right now: ", "", 1))
 }
 
 /// `before` (the text ahead of a refusal) without the engine's "command `id` is not available right now: " wrapper

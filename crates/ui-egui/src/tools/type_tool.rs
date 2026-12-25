@@ -15,6 +15,7 @@ use crate::PhotocraftApp;
 use crate::state::{MaskSelectionMode, TextEdit};
 
 pub(crate) mod character_menu_ui;
+pub(crate) mod chosen_preset;
 mod controls;
 mod defaults;
 mod dynamic_text;
@@ -60,7 +61,7 @@ pub(crate) use fonts::families_key;
 #[cfg(test)]
 use fonts::preview_text;
 pub use fonts::{families, style_label, styles, warm_fonts};
-pub(crate) use fonts::{finish_font_state, font_state, selected_style};
+pub(crate) use fonts::{families_unless_scanning, finish_font_state, font_state, selected_style, styles_unless_scanning};
 pub(crate) use glyph_alternates::{selection_in_one_line, show_for_selection};
 pub(crate) use host::LayerHost;
 pub use layout::layout;
@@ -136,6 +137,8 @@ mod ctrl_period_cancel_tests;
 #[cfg(test)]
 mod saved_path_tests;
 
+#[cfg(test)]
+mod edit_bold_italic_real_style_tests;
 #[cfg(test)]
 mod font_commit_tests;
 #[cfg(test)]

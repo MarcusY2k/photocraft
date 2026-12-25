@@ -58,13 +58,21 @@ fn same_tip(a: &BrushSettings, b: &BrushSettings) -> bool {
 }
 
 /// The name the dialog suggests, as the reference does (#19843, #20184): the tip's own name, the
-/// brush's size in px and the first free number ("Hard Round 40 1"), so OK never overwrites a
-/// preset. It comes from the brush's tip and size, whether or not the brush was picked from a
-/// preset, so saving again suggests "Hard Round 40 2" (#20457).
+/// brush's size in px and one above the highest number in use for them ("Hard Round 40 1"), so OK
+/// never overwrites a preset. Gaps are not filled: with only "... 2" left it is "... 3" (#28228).
+/// It comes from the brush's tip and size, whether or not the brush was picked from a preset, so
+/// saving again suggests "Hard Round 40 2" (#20457).
 pub fn suggested_name(presets: &[BrushPreset], brush: &BrushSettings) -> String {
     let tip = tip_name(presets, brush);
     let size = brush.size.round() as i64;
-    first_available_name(presets, (1..=presets.len().saturating_add(1)).map(|n| fit_brush_name(tip, &format!(" {size} {n}"))))
+    let numbered = |n: u64| fit_brush_name(tip, &format!(" {size} {n}"));
+    // A preset counts when it has the very name suggested for its number, so a tip name cut to the limit counts too.
+    let number = |name: &str| name.rsplit(' ').next()?.parse().ok().filter(|&n| taken([name], &numbered(n)));
+    match presets.iter().filter_map(|p| number(&p.name)).max().unwrap_or(0).checked_add(1) {
+        Some(next) => numbered(next),
+        // The highest number there is was typed by hand: any free one.
+        None => first_available_name(presets, (1..).map(numbered)),
+    }
 }
 
 /// An overlong Define Brush Preset default can come from the document's name. Keep the dialog's
@@ -125,6 +133,11 @@ fn offers_color(tool: Tool) -> bool {
     )
 }
 
+/// The pattern Include Pattern keeps: the Pattern Stamp's, while that is the tool.
+fn current_pattern(app: &PhotocraftApp) -> Option<String> {
+    (app.ui.tool == Tool::PatternStamp).then(|| crate::retouch_ui::pattern_stamp_pattern_id(app)).flatten()
+}
+
 fn preset_names(app: &PhotocraftApp) -> Vec<String> {
     app.session.tools.presets.iter().map(|p| p.name.clone()).collect()
 }
@@ -135,6 +148,8 @@ pub fn open(app: &mut PhotocraftApp, brush: Option<&BrushSettings>) -> DialogId 
     let tools = &app.session.tools;
     let names = preset_names(app);
     let with_color = offers_color(app.ui.tool);
+    // The Pattern Stamp has Include Pattern in its place (#28230), as long as there is a pattern to keep.
+    let with_pattern = current_pattern(app).is_some();
     let shown: BrushSettings = brush.unwrap_or(&tools.brush).clone();
     // Both tip name and size come from the shown brush: the Brush Settings panel's copy can be
     // ahead of the tool's brush by a frame.
@@ -160,6 +175,10 @@ pub fn open(app: &mut PhotocraftApp, brush: Option<&BrushSettings>) -> DialogId 
             // Hidden, it keeps its state.
             let color = Param::new("color", tl!("Include Color"), ParamKind::bool(false));
             rows.push(color.under_row("toolSettings").visible_when("toolSettings", true));
+        }
+        if with_pattern {
+            let pattern = Param::new("pattern", tl!("Include Pattern"), ParamKind::bool(false));
+            rows.push(pattern.under_row("toolSettings").visible_when("toolSettings", true));
         }
         let mut dialog = ParamDialog::command(KEY, tl!("New Brush"), rows).values(Bind::bound(fields)).ok_enabled(why.is_none());
         if let Some(why) = why {
@@ -244,6 +263,12 @@ pub(crate) fn run(app: &mut PhotocraftApp, _ctx: &egui::Context, result: ParamRe
         "toolSettings": tool_settings,
         "color": tool_settings && on(f, "color"),
     });
+    if tool_settings
+        && on(f, "pattern")
+        && let Some(pattern) = current_pattern(app)
+    {
+        p["pattern"] = json!(pattern);
+    }
     let brush = params::captured(app, KEY)["brush"].clone();
     if brush != Value::Null {
         p["brush"] = brush;
