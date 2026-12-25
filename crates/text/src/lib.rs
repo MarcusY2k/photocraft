@@ -22,15 +22,20 @@ mod bitmap_glyphs;
 pub mod cjk;
 mod color_glyphs;
 pub mod craft_fonts;
+mod cut_text;
 mod digits;
 #[cfg(test)]
 mod digits_tests;
 mod embolden;
+#[cfg(test)]
+mod first_baseline_tests;
 // The EngineData syntax of type layers is PSD format code: it lives in craft-psd.
 pub use craft_psd::engine_data;
 pub mod font_class;
 pub mod fonts;
 pub mod glyphs;
+#[cfg(test)]
+mod justify_all_tests;
 pub mod layout;
 pub mod match_font;
 #[cfg(test)]
@@ -55,6 +60,7 @@ use photocraft_color::PixelFormat;
 use photocraft_doc::TextLayer;
 
 pub use craft_fonts::{CRAFT_FONTS, CraftFont};
+pub use cut_text::CutText;
 pub use font_class::{FamilyTraits, FontClass, FontFormat};
 pub use fonts::{FaceInfo, FontDb, ResolvedFont};
 pub use layout::{
@@ -414,6 +420,8 @@ mod baseline_shift_caret_tests;
 mod block_tests;
 #[cfg(test)]
 mod color_tests;
+#[cfg(test)]
+mod hyphen_tests;
 #[cfg(test)]
 mod list_marker_tests;
 #[cfg(test)]
