@@ -15,6 +15,9 @@ pub mod window_keys;
 
 #[cfg(test)]
 mod art_history_digit_keys_tests;
+
+#[cfg(test)]
+mod adjustment_brush_digit_keys_tests;
 #[cfg(test)]
 mod magic_eraser_digit_keys_tests;
 #[cfg(test)]

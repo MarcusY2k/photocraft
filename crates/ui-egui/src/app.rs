@@ -101,9 +101,11 @@ impl PhotocraftApp {
             data_set_preview: Default::default(),
             held_erase: false,
             standard_maximized: false,
+            last_stroke_history: None,
             last_pencil_auto_erase: None,
             last_stroke_end: None,
             pencil_auto_erase_chain: None,
+            brush_history_end: None,
             brush_resize: Default::default(),
             move_pick: None,
             caps_lock: false,
@@ -111,6 +113,8 @@ impl PhotocraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             control: None,
             agent: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            perf_report: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             full_screen_wait_reply: None,
             live_adjust: None,
@@ -186,6 +190,7 @@ impl PhotocraftApp {
             control_invoked: false,
             run_depth: 0,
             paused_playbacks: Default::default(),
+            layer_filter_settled: Default::default(),
             type_layout: None,
             recorded_type_edit: None,
             type_path_preview: None,
@@ -281,6 +286,7 @@ impl PhotocraftApp {
             tiff_remembered: Default::default(),
             brush_tip: None,
             tip_cell: None,
+            aliased_outline: None,
             ring_backdrop: Default::default(),
             snap_cache: Default::default(),
             guide_dragging: false,
@@ -326,6 +332,8 @@ impl PhotocraftApp {
 
 impl eframe::App for PhotocraftApp {
     fn on_exit(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::perf_report::cancel(self);
         if let Err(err) = tool_memory::save_on_exit(self) {
             log::warn!("Preferences: could not save the final tool state: {err}");
         }
@@ -367,6 +375,9 @@ impl eframe::App for PhotocraftApp {
         if let Some(tablet_poll) = self.services.tablet_poll.as_mut() {
             tablet_poll(ctx, raw_input);
         }
+        // After the tablet reader, which adds the pen's moves and presses.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::perf_report::hold_input(self, raw_input);
         // An undecorated window gets its caption back when the toolkit changes its flags
         // (maximize, restore, …): take it off again before the frame is laid out (#2246).
         if let Some(window_frame) = self.services.window_frame.as_mut() {
@@ -387,7 +398,10 @@ impl eframe::App for PhotocraftApp {
         }
         ctx.data_mut(|d| d.insert_temp(focus_id, raw_input.focused));
         let typing = ctx.text_edit_focused() || self.ui.text_edit.is_some();
-        shortcuts::clipboard_keys(ctx, typing, raw_input, &mut shortcuts::services_text_reader(&mut self.services));
+        // A paste the performance report held back must not come back with its key's release.
+        if !shortcuts::measuring(self) {
+            shortcuts::clipboard_keys(ctx, typing, raw_input, &mut shortcuts::services_text_reader(&mut self.services));
+        }
         // The numeric keypad's Enter commits a type edit; the main Enter key types a line break (#15084).
         crate::type_tool::keypad_enter_commits(self, ctx, raw_input);
         #[cfg(not(target_arch = "wasm32"))]
