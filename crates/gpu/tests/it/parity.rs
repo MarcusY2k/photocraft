@@ -424,6 +424,15 @@ fn check_full(g: &mut Gpu, doc: &Document, what: &str) -> Diff {
     diff_rect_full(g, doc, doc.bounds(), what).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// A layer of many tiles uploads them together in one buffer (`put_tile_batch`): each tile must
+/// arrive at its own place, with every tile holding other pixels.
+#[test]
+fn tiles_uploaded_in_one_batch_keep_their_places() {
+    let Some(mut g) = gpu() else { return };
+    let doc = base_doc(TILE_SIZE as u32 * 3, TILE_SIZE as u32 * 3);
+    check(&mut g, &doc, "3 x 3 tiles of noise");
+}
+
 /// Growing a layer's tile footprint keeps the old texels in the overlap (`keep_overlap`)
 /// while the same update rewrites tiles inside that overlap (#6243): whatever submission
 /// shape the copy takes, the kept overlap must never overwrite tiles the same update
@@ -1059,6 +1068,14 @@ fn adjustments() -> Vec<Adjustment> {
             source: None,
         },
         Adjustment::GradientMap { stops: vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 1.0, 1.0])], reverse: true, dither: true, source: None },
+        // 8-bit slope-scaled dither where the slope changes at a stop (on a LUT knot: 0.4 × 4095
+        // is whole), so the shader's knot curve and LUT slope are checked against the CPU (#14700).
+        Adjustment::GradientMap {
+            stops: vec![(0.0, [0.0, 0.0, 0.0]), (0.4, [0.9, 0.2, 0.1]), (1.0, [1.0, 1.0, 1.0])],
+            reverse: false,
+            dither: true,
+            source: None,
+        },
         Adjustment::ColorBalance { shadows: [20.0, -10.0, 5.0], midtones: [-15.0, 10.0, 30.0], highlights: [0.0, 5.0, -20.0], preserve_luminosity: true },
         Adjustment::ColorBalance { shadows: [10.0, 0.0, 0.0], midtones: [0.0, 0.0, 0.0], highlights: [0.0, 0.0, 10.0], preserve_luminosity: false },
         Adjustment::SelectiveColor { relative: true, adjustments: selective() },
@@ -1163,6 +1180,18 @@ fn adjustment_layers() {
         d.layers.push(Layer::new("th", LayerContent::Adjustment(Adjustment::Threshold { level: 0.5 })));
         check(&mut g, &d, &format!("threshold {depth:?}"));
         d.layers.pop();
+        // Gradient Map dither: the ordered dither, since the slope-scaled noise is 8-bit only
+        // (compose::adjust). A stop a third of the way in, so the slope varies across the ramp
+        // and a wrong dither mode would show.
+        let gm = Adjustment::GradientMap {
+            stops: vec![(0.0, [0.0, 0.0, 0.0]), (0.3, [0.9, 0.2, 0.1]), (1.0, [1.0, 1.0, 1.0])],
+            reverse: false,
+            dither: true,
+            source: None,
+        };
+        d.layers.push(Layer::new("gm", LayerContent::Adjustment(gm)));
+        check(&mut g, &d, &format!("gradient map dither {depth:?}"));
+        d.layers.pop();
         // Grain: on a 2.2-power encoding and unclipped at 32 bits, placed by the document pixel.
         // The adjacent seeds must stay distinct even after passing through float uniforms.
         for seed in [i32::MIN, i32::MIN + 1] {
@@ -1206,7 +1235,6 @@ fn threshold_ties_split_like_the_cpu() {
 
 /// A legacy Brightness/Contrast layer at Contrast 100 splits every level where the CPU does,
 /// with a brightness moving the edge (#25569).
-#[test]
 fn legacy_contrast_cut_splits_like_the_cpu() {
     let Some(mut g) = gpu() else { return };
     for depth in [SampleType::U8, SampleType::U16] {
@@ -4421,6 +4449,25 @@ fn the_focused_view_stays_resident_after_a_full_refresh() {
     }
 }
 
+/// A GPU sharing the system's memory gives the pages back while the CPU draws; the next refresh
+/// has to bring them in again.
+fn released_layer_pages_come_back_with_the_same_pixels() {
+    let Some(g) = gpu() else { return };
+    let d = small_big_doc();
+    let mut comp = g.comp.sibling();
+    comp.set_texture_limit(PAGED_LIMIT);
+    // Without the reused lower stack the second refresh needs every page again.
+    comp.set_composite_cache_budget(0);
+    let cpu = photocraft_compose::render(&d, d.bounds());
+    photocraft_gpu::render_to_vec(&mut comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+    let held = comp.resident_bytes();
+    comp.release_pages();
+    assert!(comp.resident_bytes() < held / 2, "{} of {held} bytes still held", comp.resident_bytes());
+    let out = photocraft_gpu::render_to_vec(&mut comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+    assert!(worst_diff(&cpu.px, &out).0 <= TOL);
+    assert_eq!(comp.resident_bytes(), held);
+}
+
 fn layer_pages_that_just_miss_borrow_the_effect_map_share() {
     let Some(g) = gpu() else { return };
     let d = big_doc();
@@ -5218,6 +5265,18 @@ fn outer_glow_issue_doc(anti_aliased: bool) -> Document {
     outer_glow_doc(10.0, 0.0, anti_aliased)
 }
 
+/// #26289: the Size 1 falloff is convolved after spread on whole and paged GPU renders.
+#[test]
+fn outer_glow_one_pixel_spread_remainder_matches_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for (size, spread) in [(5.0, 0.89), (3.0, 0.5), (2.0, 0.5), (5.0, 1.0), (5.0, 0.6)] {
+        for anti_aliased in [false, true] {
+            let doc = outer_glow_doc(size, spread, anti_aliased);
+            check(&mut g, &doc, &format!("#26289 Size {size} Spread {spread}, anti-aliased {anti_aliased}"));
+        }
+    }
+}
+
 /// The ten R levels outwards from each of the issue's four edges of a 400 x 300 flatten.
 fn outer_glow_ramps(px: &[[f32; 4]]) -> [Vec<f32>; 4] {
     let r = |x: i32, y: i32| px[(y * 400 + x) as usize][0] * 255.0;
@@ -5428,6 +5487,7 @@ const ADJUSTMENTS_AND_FILLS_MATCH_THE_CPU: &[(&str, fn())] = cases![
     special_eight_fill_on_adjustment_layers_matches_cpu,
     hdr_hue_saturation_bright_colours,
     threshold_ties_split_like_the_cpu,
+    legacy_contrast_cut_splits_like_the_cpu,
     grain_on_a_canvas_larger_than_one_gpu_cell_matches_the_cpu,
     integration_adjustment_fill_opacity_masks_and_hdr_match_cpu,
     dissolve_clipped_adjustment_matches_cpu,
@@ -5553,6 +5613,7 @@ const EFFECT_MAPS_AND_LARGE_DOCUMENTS_UPDATE_IN_PLACE: &[(&str, fn())] = cases![
     documents_larger_than_the_texture_limit,
     pages_are_evicted_under_the_budget,
     the_focused_view_stays_resident_after_a_full_refresh,
+    released_layer_pages_come_back_with_the_same_pixels,
     layer_pages_that_just_miss_borrow_the_effect_map_share,
 ];
 
