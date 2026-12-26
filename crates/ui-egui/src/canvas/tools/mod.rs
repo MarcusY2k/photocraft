@@ -28,7 +28,7 @@ use std::collections::HashMap;
 
 use craft::behavior::geometry::SnapLine;
 use craft::behavior::kurbo::{Size, Vec2};
-use craft::behavior::{CancelReason, Cursor, GesturePhase, PointerButton};
+use craft::behavior::{CancelReason, Cursor, GesturePhase, PointerButton, PressStart};
 use craft::draw::ui::{CropShown, CropToolPass};
 use craft::keymap::{Key, Mods};
 use craft::ui::canvas::{
@@ -125,6 +125,8 @@ pub(crate) struct CanvasTools {
     stroke_origin: Option<([f64; 2], StrokeOrigin)>,
     /// The active document which an inactive Eyedropper gesture deliberately left active.
     inactive_eyedropper_from: Option<u64>,
+    /// The last press that made a floating window the active one, with that window's canvas (#27193).
+    pub(crate) activating_press: Option<(CanvasHost, PressStart)>,
     /// Secondary angles before their first shared update, keyed by document identity. Keep these through an option
     /// change so cancelling a live drag can still undo its earlier updates without changing any other camera state.
     rotation_before: HashMap<photocraft_doc::DocId, f32>,
@@ -164,6 +166,7 @@ impl Default for CanvasTools {
             gesture_on: None,
             stroke_origin: None,
             inactive_eyedropper_from: None,
+            activating_press: None,
             rotation_before: HashMap::new(),
             #[cfg(test)]
             frames: None,
@@ -393,8 +396,15 @@ impl<'a> ToolScope<'a> {
 }
 
 /// Why a press with `tool` must not start: it would paint on or move a hidden target layer (the engine refuses the
-/// command; refusing the press keeps the live stroke from drawing first).
-fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
+/// command; refusing the press keeps the live stroke from drawing first). `alt`: ⌥ is held, which flips the Eraser's
+/// Erase to History.
+fn hidden_target(app: &PhotocraftApp, tool: Tool, alt: bool) -> Option<&'static str> {
+    // A plain Eraser stroke may paint a mask inside a hidden group (#28515), so the check gets its flag and its target,
+    // which a filter mask targeted in the Layers panel has in the app only. Erase to History keeps the general check.
+    if tool == Tool::Eraser && crate::eraser_ui::planned_drag_tool(app, tool, alt, false) == Some(Tool::Eraser) {
+        let params = serde_json::json!({"erase": true, "target": super::paint_target(app)});
+        return photocraft_engine::hidden_target::refusal(&app.session, "paint.stroke", &params);
+    }
     let cmd = match tool {
         Tool::Move => "layer.translate",
         Tool::RedEye => "paint.redEye",
@@ -413,11 +423,11 @@ fn hidden_target(app: &PhotocraftApp, tool: Tool) -> Option<&'static str> {
 /// The press-time refusals: a hidden target layer, and for the tools with an alert in `brush_refusal` a locked layer or
 /// a group's pixels. Those tools say why in an alert; the other tools say a hidden target in the status bar. True when
 /// the press is refused.
-fn press_refused(app: &mut PhotocraftApp, tool: Tool, context: crate::brush_refusal::PressContext) -> bool {
+fn press_refused(app: &mut PhotocraftApp, tool: Tool, alt: bool, context: crate::brush_refusal::PressContext) -> bool {
     if crate::eraser_ui::background_eraser_blocked(app, tool) {
         return true;
     }
-    let hidden = hidden_target(app, tool);
+    let hidden = hidden_target(app, tool, alt);
     if let Some(message) = crate::brush_refusal::alert_for_press(app, tool, hidden.is_some(), context) {
         let _ = crate::dialogs::alerts::alert(app, message);
         return true;
@@ -695,14 +705,15 @@ impl Preflight<'_, '_> {
             if tool == Tool::AdjustmentBrush {
                 return crate::adjustment_brush::press_refused(app);
             }
-            // Auto-Select's press picks the layer to move, so the hidden active layer is not its target.
+            // Auto-Select's press picks the layer to move, so the hidden active layer is not its target. A press inside
+            // the selection picks nothing while a layer is active (#27053); with none, it picks.
             // ⌘ flips Auto-Select only in the Move tool itself, not in the Move that ⌘ summons (#9619).
             let flip = mods.cmd && app.ui.tool == Tool::Move;
-            let picks = tool == Tool::Move && !crate::move_ui::moves_selected_pixels_with(app, tool) && app.ui.tool_options.move_auto_select != flip;
+            let picks = tool == Tool::Move && !crate::move_ui::press_inside_selection(app, at) && app.ui.tool_options.move_auto_select != flip;
             // The Spot Healing Brush's Alt-click heals nothing whatever the target is, so its alert comes before the
             // target-painting refusals (#12563).
             let refused = crate::retouch_ui::spot_healing_alt_click(app, tool, mods)
-                || (!picks && press_refused(app, tool, context))
+                || (!picks && press_refused(app, tool, mods.alt, context))
                 || crate::rasterize_prompt::intercept(app, tool, at[0], at[1], pressure)
                 || refuse_group(app, tool)
                 || crate::retouch_ui::clone_stamp_without_source(app, tool);
@@ -814,6 +825,9 @@ fn with_rig<R>(
         ..
     } = tools;
     let outline_open = selection.outline_open() || outline_fill.outline_open();
+    // A press that ended without reaching the Eyedropper leaves its ring; drop it in the first pass after the press,
+    // under any selected tool, so no later gesture of another tool inherits it (#27175).
+    eyedropper.forget_ended(ctx);
     let result = {
         let scope = ToolScope::new(app, ctx.clone());
         let mut boxed: Option<FamilyTool<'_>> = None;
@@ -1063,6 +1077,13 @@ pub(crate) fn run(app: &mut PhotocraftApp, ui: &egui::Ui, host: CanvasHost, out:
         let response = tool_host.smart_guide_color(smart).temporary_tool(temporary).run(ui, out, selected);
         (response, selected.autoscrolls_on_hover())
     });
+    // The Zoom tool reports a step for a click alone, not for a drag, a scrub or a press held still. The click whose
+    // press made this window the active one does no more than that: its step is taken back, here and for the windows
+    // that would follow it.
+    let activated = out.press.phase.start().is_some_and(|start| tools.activating_press == Some((host, start)));
+    if activated && response.zoom_step.take().is_some() {
+        response.view = out.view;
+    }
     // `out.space` is the view this pass started from, before the drag's turn.
     if let (Some(angle), Some(space)) = (response.rotation, out.space.as_ref()) {
         crate::haptics::on_rotation(app, pointer::mods(&ctx).shift, space.view.rotation, angle);
@@ -1278,6 +1299,12 @@ pub(crate) fn cancel_document_gesture(app: &mut PhotocraftApp, ctx: &egui::Conte
     if ToolHost::in_gesture(ctx, host.canvas_id()) {
         tool_changed(app, ctx, host);
     }
+}
+
+/// Whether a painting stroke is being drawn with its gesture still running, on any canvas. The stroke's record alone can
+/// outlive the gesture: after a tool change in mid-stroke the release goes to the new tool (#27470).
+pub(crate) fn stroke_held(app: &PhotocraftApp) -> bool {
+    app.canvas_tools.paint.stroke.is_some() && app.canvas_tools.gesture_on.is_some_and(|(_, host)| ToolHost::in_gesture(app.ctx(), host.canvas_id()))
 }
 
 /// Whether the active document's own canvas has a gesture running, for the readers with no `Context` at hand.

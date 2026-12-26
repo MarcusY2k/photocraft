@@ -9,8 +9,8 @@ use craft::theme::{ModeChoice, Rgba, Size, Srgba, TextSize, ThemeId};
 use craft::theme_store::{AppearanceAction, AppearanceDraft, SelectionChange, SuiteView, Target};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Swatch};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing};
-use craft::ui::display::{Icon, Picture, PictureSize, Shade, Text};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::display::{Divider, Elide, Icon, Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
@@ -42,6 +42,7 @@ use photocraft_engine::prefs::{BrushTipOutlineWeight, RawSharpen, RawSharpenAmou
 pub(super) mod artboard_guides;
 #[path = "path_control_color_rows.rs"]
 pub(super) mod path_control_color_rows;
+mod scratch_drives;
 
 /// File Handling › Recent File List Contains, the length of File › Open Recent.
 pub(super) const RECENT_FILE_COUNT: &str = "fileHandling.recentFileCount";
@@ -98,6 +99,11 @@ pub(super) const AGENTS_PAGE: &str = "integrations";
 /// Let Agents Connect on the Agents page: without the suite's `AI-MCP` flag, the person's consent to agents.
 #[cfg(not(target_arch = "wasm32"))]
 const CONNECT_AGENTS: &str = "integrations.connectAgents";
+/// Preferences › History Log (#25940): the check box that titles the page's one group, and the settings inside it.
+pub(super) const HISTORY_LOG_ENABLED: &str = "historyLog.enabled";
+pub(super) const HISTORY_LOG_DESTINATION: &str = "historyLog.destination";
+pub(super) const HISTORY_LOG_FILE: &str = "historyLog.filePath";
+pub(super) const HISTORY_LOG_DETAIL: &str = "historyLog.detail";
 /// The scratch disk entry that names the system's temporary folder rather than a path.
 const SYSTEM_TEMP: &str = "(system temp)";
 
@@ -107,6 +113,8 @@ const SYSTEM_TEMP: &str = "(system temp)";
 pub(super) struct PrefsCustom {
     suite: Option<SuiteView>,
     picker_open: bool,
+    /// History Log's save dialog is out: the window waits for its answer as it does for a Color Picker.
+    log_file_pick_open: bool,
     // Shared only by clones for this Preferences pass; never a global pending picker request.
     pending_color: Arc<Mutex<Option<ColorRequest>>>,
     lang: crate::i18n::Lang,
@@ -127,6 +135,11 @@ pub(super) struct PrefsCustom {
 }
 
 impl PrefsCustom {
+    /// What to close before Apply, while [`nested_open`](CustomSettings::nested_open) holds.
+    pub(super) fn close_first(&self) -> &'static str {
+        if self.log_file_pick_open { tl!("Close the save dialog first.") } else { tl!("Close the Color Picker first.") }
+    }
+
     pub(super) fn take_pending_color(&self) -> Option<ColorRequest> {
         self.pending_color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
@@ -139,6 +152,7 @@ impl PrefsCustom {
         PrefsCustom {
             suite: app.framework.appearance_view(),
             picker_open,
+            log_file_pick_open: log_file_pick_open(app.ctx()),
             pending_color: Arc::default(),
             lang: crate::i18n::Lang::from_pref(&app.session.prefs().interface.language),
             gpu_info,
@@ -178,6 +192,7 @@ impl CustomSettings<PrefPages> for PrefsCustom {
             MEMORY_MB => self.memory_mb_row(ui, draft),
             HISTORY_STATES | CACHE_LEVELS => performance_count_row(ui, draft, key),
             RENDERING_MODE => rendering_mode_row(ui, draft),
+            HISTORY_LOG_ENABLED => history_log_group(ui, draft),
             super::fields::EXPORT_LOCATION => export_location_row(ui, draft),
             RAW_XMP_SIDECARS => raw_xmp_sidecars_row(ui, draft),
             GPU_BACKEND => self.gpu_rows(ui, draft),
@@ -261,7 +276,7 @@ impl CustomSettings<PrefPages> for PrefsCustom {
     }
 
     fn nested_open(&self) -> bool {
-        self.picker_open
+        self.picker_open || self.log_file_pick_open
     }
 }
 
@@ -1574,6 +1589,192 @@ fn rendering_mode_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     help(ui, tl!("Applies at next launch."));
 }
 
+/// The save dialog History Log has asked for, and why the last one made no file. It is kept with the pass that last
+/// drew the group, where the window can reach it: while a dialog is out Preferences takes no input
+/// ([`PrefsCustom::nested_open`]), and [`drop_stray_log_file_pick`] forgets one whose group is gone.
+#[derive(Clone, Default)]
+struct LogFilePick {
+    ticket: Option<craft::host::PickId>,
+    failed: Option<String>,
+    drawn: u64,
+}
+
+fn log_file_pick_id() -> egui::Id {
+    egui::Id::unique("photocraft.prefs.history_log_file_pick")
+}
+
+fn log_file_pick(ctx: &egui::Context) -> LogFilePick {
+    ctx.data(|data| data.get_temp::<LogFilePick>(log_file_pick_id())).unwrap_or_default()
+}
+
+/// Whether History Log's save dialog is out and unanswered.
+fn log_file_pick_open(ctx: &egui::Context) -> bool {
+    log_file_pick(ctx).ticket.is_some()
+}
+
+/// What a control client is told when it writes the draft while History Log's save dialog is out: the window takes
+/// no input then, and neither does the draft, so the answer lands on the choice that asked for it.
+pub(super) fn log_file_pick_refusal(ctx: &egui::Context) -> Option<&'static str> {
+    log_file_pick_open(ctx).then(|| tl!("Close the save dialog first."))
+}
+
+/// Forgets History Log's save dialog once nothing can take its answer: Preferences closed or drawing another page
+/// (`page_shown` false; automation can change the page or the search while the dialog is out), or the group stopped
+/// being drawn. The file service then cancels the dialog and writes no file for it, and the group's notice goes with
+/// it. `true` when a dialog was dropped unanswered: the caller puts a draft left without a file back to Metadata
+/// ([`log_destination_needs_file`]).
+pub(super) fn drop_stray_log_file_pick(ctx: &egui::Context, files: &dyn craft::host::Files, page_shown: bool) -> bool {
+    let pick = log_file_pick(ctx);
+    if pick.ticket.is_none() && pick.failed.is_none() {
+        return false;
+    }
+    if page_shown && pick.drawn + 2 >= ctx.cumulative_pass_nr() {
+        return false;
+    }
+    if let Some(ticket) = pick.ticket {
+        files.forget(ticket);
+    }
+    ctx.data_mut(|data| data.remove_temp::<LogFilePick>(log_file_pick_id()));
+    pick.ticket.is_some()
+}
+
+/// Puts the destination back to Metadata while no file is chosen, so a file destination never stays without a file:
+/// after a save dialog's answer, and after one dropped unanswered.
+pub(super) fn log_destination_needs_file(draft: &mut SettingsDraft) {
+    if draft.get::<String>(HISTORY_LOG_FILE).unwrap_or_default().is_empty() {
+        draft.set(HISTORY_LOG_DESTINATION, &"metadata".to_string());
+    }
+}
+
+/// The save dialog for the History Log file (#25940): `PhotoCraft Edit Log.txt`, of type Log (*.txt), starting in the
+/// last save folder while History Log has no folder of its own. The file service writes the empty file, after its
+/// replace question for an existing one, so the chosen file is there and empty once the answer arrives.
+fn log_file_request(files: &dyn craft::host::Files) -> craft::host::PickRequest {
+    let name = crate::i18n::fmt(tl!("{app} Edit Log"), &[("app", "PhotoCraft")]);
+    let request = craft::host::PickRequest::save("historyLog").file_name(format!("{name}.txt")).filter(tl!("Log (*.txt)"), &["txt"]).suggested_extension("txt");
+    match files.last_folder("document") {
+        Some(folder) => request.default_directory(folder),
+        None => request,
+    }
+}
+
+/// The Edit Log Items choices, labelled in the language the window is drawn in.
+fn log_detail_options() -> Vec<(String, String)> {
+    choices_of(HISTORY_LOG_DETAIL).into_iter().map(|(id, label)| (id, crate::i18n::t(&label).to_owned())).collect()
+}
+
+/// The labels [`history_log_group`] draws. The group stands in for the page's generated rows, so Search finds the page
+/// by a setting only through these words (and its title). Keep them in step with the group; they are looked up by
+/// their English text, as `tl!` does, so a translated query finds the page too.
+pub(super) const HISTORY_LOG_SEARCH_WORDS: &[Word] = &[
+    Word::plain("Save Log Items To"),
+    Word::plain("Metadata"),
+    Word::plain("Text File"),
+    Word::plain("Both"),
+    Word::plain("Choose…"),
+    Word::plain("Edit Log Items"),
+    Word::plain("Sessions only"),
+    Word::plain("Concise"),
+    Word::plain("Detailed"),
+];
+
+/// Preferences › History Log (#25940), the reference application's one group: its title is the History Log check box,
+/// and inside it "Save Log Items To:" with the Metadata / Text File / Both radios, Choose… and the chosen path beside
+/// them, a separator, and Edit Log Items. Off greys the whole body (the choices stay shown); Metadata greys Choose… and
+/// the path. Text File or Both with no path asks for the file at once; with a path, only Choose… asks. While no path
+/// is set, anything but a saved file the app can name puts the radio back to Metadata, so a file destination never
+/// stays without a file; the reason shows under the radios unless the user cancelled. A host that can't pick paths
+/// (the web build) offers Metadata only. The path is stored as the file service answered it.
+fn history_log_group(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
+    let was_on: bool = draft.get(HISTORY_LOG_ENABLED).unwrap_or(false);
+    let mut on = was_on;
+    GroupBox::new(tl!("History Log"), Some(Bind::bound(&mut on))).show(ui, |ui, cx| {
+        let host = cx.env.host().cloned();
+        let can_pick = host.as_ref().is_some_and(|host| host.files().can_pick());
+        let mut pick = log_file_pick(ui.ctx());
+        if let Some(ticket) = pick.ticket
+            && let Some(answer) = cx.take_pick_answer(ticket)
+        {
+            pick.ticket = None;
+            pick.failed = match answer {
+                craft::host::Picked::Saved { path, .. } => match crate::file_open::path_text(&path, true) {
+                    Ok(path) => {
+                        draft.set(HISTORY_LOG_FILE, &path);
+                        None
+                    }
+                    Err(unnamed) => Some(unnamed),
+                },
+                craft::host::Picked::Failed(error) | craft::host::Picked::Unavailable(error) => {
+                    Some(crate::i18n::fmt(tl!("The log file could not be created: {error}"), &[("error", &error)]))
+                }
+                _ => None,
+            };
+            log_destination_needs_file(draft);
+        }
+        let destination: String = draft.get(HISTORY_LOG_DESTINATION).unwrap_or_else(|| "metadata".to_string());
+        let path: String = draft.get(HISTORY_LOG_FILE).unwrap_or_default();
+        let mut ask = false;
+        Text::new(tl!("Save Log Items To:")).show(ui);
+        Row::new().show(ui, |ui, _| {
+            // The radios are one group of their own: a group that held Choose… would take it out of the Tab order. So
+            // Choose… and the path stand beside the group, as far down as Text File is.
+            let mut drop = 0.0;
+            let group = RadioGroup::new(tl!("Save Log Items To"), Bind::given(destination.clone())).show(ui, |ui, _| {
+                Stack::new().show(ui, |ui, _| {
+                    let first = Radio::new("metadata".to_string()).label(tl!("Metadata")).show(ui);
+                    let second = Radio::new("textFile".to_string()).label(tl!("Text File")).enabled(can_pick).show(ui);
+                    drop = second.rect.top() - first.rect.top();
+                    Radio::new("both".to_string()).label(tl!("Both")).enabled(can_pick).show(ui);
+                });
+            });
+            let mut shown = destination.clone();
+            if let Some(picked) = group.output.value().cloned()
+                && picked != destination
+            {
+                draft.set(HISTORY_LOG_DESTINATION, &picked);
+                ask |= picked != "metadata" && path.is_empty();
+                shown = picked;
+            }
+            Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                ui.add_space(drop);
+                Row::new().enabled(can_pick && shown != "metadata").show(ui, |ui, _| {
+                    ask |= Button::new(tl!("Choose…")).show(ui).clicked();
+                    if !path.is_empty() {
+                        Text::new(path.clone()).role(TypeRole::Caption).elide(Elide::Middle).show(ui);
+                    }
+                });
+            });
+        });
+        if ask && let Some(host) = &host {
+            let files = host.files();
+            if let Some(old) = pick.ticket {
+                files.forget(old);
+            }
+            pick.ticket = Some(files.save(log_file_request(files), Vec::new()));
+            pick.failed = None;
+        }
+        if let Some(reason) = pick.failed.clone() {
+            Notice::new(Tone::Bad, Label::from(reason)).layout(NoticeLayout::Inline).show(ui);
+        }
+        if pick.ticket.is_some() || pick.failed.is_some() {
+            pick.drawn = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|data| data.insert_temp(log_file_pick_id(), pick));
+        } else {
+            ui.data_mut(|data| data.remove_temp::<LogFilePick>(log_file_pick_id()));
+        }
+        Divider::horizontal().show(ui);
+        let detail: String = draft.get(HISTORY_LOG_DETAIL).unwrap_or_else(|| "concise".to_string());
+        if let Some(next) = choose(ui, tl!("Edit Log Items"), "history-log-detail", detail.clone(), &log_detail_options())
+            && next != detail
+        {
+            draft.set(HISTORY_LOG_DETAIL, &next);
+        }
+    });
+    if on != was_on {
+        draft.set(HISTORY_LOG_ENABLED, &on);
+    }
+}
+
 /// An enabled disk may be unticked only while another entry stays enabled, so spilling is not switched off by accident.
 fn scratch_disk_may_untick(disks: &[Value]) -> bool {
     disks.iter().filter(|d| d.get("enabled").and_then(Value::as_bool).unwrap_or(false)).count() > 1
@@ -1591,9 +1792,11 @@ fn scratch_disk_selection_id() -> egui::Id {
     egui::Id::unique("photocraft.prefs.scratch_disk_selection")
 }
 
-/// Forgets the pick when Preferences opens, so a window opened again before the page is drawn starts with no row picked.
+/// Forgets the pick and the drives when Preferences opens, so a window opened again before the page is drawn starts with
+/// no row picked and reads the drives anew.
 pub(super) fn forget_scratch_disk_selection(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove_temp::<(Option<usize>, u64)>(scratch_disk_selection_id()));
+    scratch_drives::forget(ctx);
 }
 
 fn set_scratch_disk_selection(ui: &egui::Ui, picked: Option<usize>) {
@@ -1609,51 +1812,32 @@ fn move_scratch_disk(disks: &mut [Value], from: usize, step: isize) -> Option<us
     Some(to)
 }
 
-/// Per disk a numbered pick, a checkbox and a path, two arrows right of the list that move the picked disk, an Add disk
-/// button, and the warning when the scratch directory reports no free space.
+/// The drives in a table and below it the folders the user added, each with a numbered pick, a checkbox and a path; two
+/// arrows right of them that move the picked disk, an Add disk button, and the warning when the scratch directory
+/// reports no free space. The numbers are the order the disks are used in, over the table and the folders together.
 fn scratch_disks_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
     let disks: Vec<Value> = draft.get(SCRATCH_DISKS).unwrap_or_default();
-    let picked = scratch_disk_selection(ui).filter(|i| *i < disks.len());
+    let places = scratch_drives::Places::of(ui, &disks);
+    let picked = scratch_disk_selection(ui).filter(|i| *i < places.shown.len());
     let mut clicked = None;
+    let mut ticked = None;
     let mut moved = None;
-    Row::new().show(ui, |ui, _| {
-        Stack::new().show(ui, |ui, _| {
-            for (i, disk) in disks.iter().enumerate() {
-                let on = disk.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                let path = disk.get("path").and_then(Value::as_str).unwrap_or("").to_string();
-                let path_key = format!("{SCRATCH_DISKS}[{i}].path");
-                Row::new().show(ui, |ui, _| {
-                    // The row's place in the list, which is its priority; picking it is what the arrows move. Each pick is
-                    // a group of its own around the radio alone: a group that held the whole row would take the Browse
-                    // button into its arrow-key group and out of the Tab order.
-                    let mut choice = if picked == Some(i) { i.to_string() } else { String::new() };
-                    RadioGroup::new(tl!("Scratch disk order"), Bind::bound(&mut choice)).show(ui, |ui, _| {
-                        Radio::new(i.to_string()).label((i + 1).to_string()).show(ui);
-                    });
-                    if choice == i.to_string() && picked != Some(i) {
-                        clicked = Some(i);
-                    }
-                    let mut next = on;
-                    Checkbox::new(Bind::bound(&mut next)).label(tl!("Enabled")).id_salt(("disk-enabled", i)).show(ui);
-                    if next != on && (next || scratch_disk_may_untick(&disks)) {
-                        draft.set(&format!("{SCRATCH_DISKS}[{i}].enabled"), &next);
-                    }
-                    // The system's temporary folder is named, not browsed for.
-                    if path.trim() == SYSTEM_TEMP {
-                        let mut typed = path.clone();
-                        TextField::new(tl!("Path"), Bind::bound(&mut typed)).id_salt(("disk-path", i)).show(ui);
-                        if typed != path {
-                            draft.set(&path_key, &typed);
-                        }
-                    } else {
-                        PathSetting::new(tl!("Path"), &path_key, draft, craft::host::PickRequest::folder("scratch")).show(ui);
-                    }
-                });
+    Row::new().fill_width().show(ui, |ui, _| {
+        Stack::new().fill_width().show(ui, |ui, _| {
+            if places.has_drives() {
+                let edit = scratch_drives::table(ui, &places, &disks, picked);
+                (clicked, ticked) = (edit.picked, edit.ticked);
+            }
+            for (at, place) in places.shown.iter().enumerate() {
+                let Some((i, disk)) = place.entry.and_then(|i| Some((i, disks.get(i)?))) else { continue };
+                if place.drive.is_none() {
+                    scratch_folder_row(ui, draft, (i, disk), at, picked, &mut clicked, &mut ticked);
+                }
                 // Which folder that names: on Linux a /tmp kept in memory gives way to one on disk. One line, cut in the
                 // middle with the whole path in its tooltip: wrapped, a long path grew past the Disks field and put Add disk
                 // out of reach.
                 #[cfg(not(target_arch = "wasm32"))]
-                if path.trim() == SYSTEM_TEMP {
+                if disk.get("path").and_then(Value::as_str).is_some_and(|path| path.trim() == SYSTEM_TEMP) {
                     let dir = photocraft_engine::system_temp_dir().display().to_string();
                     Text::new(crate::i18n::fmt(tl!("System temp folder: {path}"), &[("path", &dir)]))
                         .role(TypeRole::Caption)
@@ -1671,21 +1855,34 @@ fn scratch_disks_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
             }
         });
     });
-    let mut picked = clicked.or(picked);
-    if let Some((from, step)) = moved {
-        // The list as the draft holds it now: a path or an Enabled tick written earlier in this pass stays.
-        let mut reordered: Vec<Value> = draft.get(SCRATCH_DISKS).unwrap_or_default();
-        if let Some(to) = move_scratch_disk(&mut reordered, from, step) {
-            draft.set(SCRATCH_DISKS, &reordered);
-            picked = Some(to);
-        }
+    let added = Button::new(tl!("Add disk")).show(ui).clicked();
+    // Judged on what the untick leaves on, with a path written earlier in this pass.
+    let ticked =
+        ticked.filter(|(at, on)| *on || scratch_disk_may_untick(&places.entries_for_untick(&draft.get::<Vec<Value>>(SCRATCH_DISKS).unwrap_or_default(), *at)));
+    // Past either end nothing moves, and the draft stays as it is.
+    let moved = moved.filter(|(from, step): &(usize, isize)| from.checked_add_signed(*step).is_some_and(|to| to < places.shown.len()));
+    let mut to = None;
+    // One write for all of it, since each reorders the entries the places stand for. A changed path alone reorders
+    // nothing: a field commits when the mouse goes down elsewhere, and the row under that click would move away.
+    if added || ticked.is_some() || moved.is_some() {
+        places.write(ui, draft, |disks| {
+            if let Some((at, on)) = ticked
+                && let Some(disk) = disks.get_mut(at).and_then(Value::as_object_mut)
+            {
+                disk.insert("enabled".into(), json!(on));
+            }
+            if let Some((at, false)) = ticked {
+                places.switch_off_rest(disks, at);
+            }
+            if let Some((from, step)) = moved {
+                to = move_scratch_disk(disks, from, step);
+            }
+            if added {
+                disks.push(json!({"enabled": true, "path": ""}));
+            }
+        });
     }
-    set_scratch_disk_selection(ui, picked);
-    if Button::new(tl!("Add disk")).show(ui).clicked() {
-        let mut disks: Vec<Value> = draft.get(SCRATCH_DISKS).unwrap_or_default();
-        disks.push(json!({"enabled": true, "path": ""}));
-        draft.set(SCRATCH_DISKS, &disks);
-    }
+    set_scratch_disk_selection(ui, to.or(clicked).or(picked));
     let scratch = photocraft_raster::spill::stats();
     if scratch.free_space_unmeasured {
         let dir = scratch.dir.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| tl!("Unknown").into());
@@ -1697,6 +1894,49 @@ fn scratch_disks_row(ui: &mut egui::Ui, draft: &mut SettingsDraft) {
         );
         Text::new(warning).tone(Tone::Warn).show(ui);
     }
+}
+
+/// A scratch folder that is no drive: the stored entry `disk`, `at` in the order the disks are used in. A click on its
+/// Enabled box goes to `ticked`, as one in the table does.
+fn scratch_folder_row(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    (i, disk): (usize, &Value),
+    at: usize,
+    picked: Option<usize>,
+    clicked: &mut Option<usize>,
+    ticked: &mut Option<(usize, bool)>,
+) {
+    let on = disk.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let path = disk.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+    let path_key = format!("{SCRATCH_DISKS}[{i}].path");
+    Row::new().show(ui, |ui, _| {
+        // The row's place in the list, which is its priority; picking it is what the arrows move. Each pick is
+        // a group of its own around the radio alone: a group that held the whole row would take the Browse
+        // button into its arrow-key group and out of the Tab order.
+        let mut choice = if picked == Some(at) { at.to_string() } else { String::new() };
+        RadioGroup::new(tl!("Scratch disk order"), Bind::bound(&mut choice)).show(ui, |ui, _| {
+            Radio::new(at.to_string()).label((at + 1).to_string()).show(ui);
+        });
+        if choice == at.to_string() && picked != Some(at) {
+            *clicked = Some(at);
+        }
+        let mut next = on;
+        Checkbox::new(Bind::bound(&mut next)).label(tl!("Enabled")).id_salt(("disk-enabled", i)).show(ui);
+        if next != on {
+            *ticked = Some((at, next));
+        }
+        // The system's temporary folder is named, not browsed for.
+        if path.trim() == SYSTEM_TEMP {
+            let mut typed = path.clone();
+            TextField::new(tl!("Path"), Bind::bound(&mut typed)).id_salt(("disk-path", i)).show(ui);
+            if typed != path {
+                draft.set(&path_key, &typed);
+            }
+        } else {
+            PathSetting::new(tl!("Path"), &path_key, draft, craft::host::PickRequest::folder("scratch")).show(ui);
+        }
+    });
 }
 
 /// The pen's pressure response.
@@ -1989,6 +2229,9 @@ fn cursor_preview_image(bitmap: Option<&CursorBitmap>, scale: f32, painting: boo
 }
 
 #[cfg(test)]
+#[path = "../scratch_disks_drive_table_tests.rs"]
+mod scratch_disks_drive_table_tests;
+#[cfg(test)]
 #[path = "../scratch_disks_last_active_tests.rs"]
 mod scratch_disks_last_active_tests;
 #[cfg(test)]
@@ -2033,3 +2276,7 @@ mod select_custom_canvas_color_tests;
 #[cfg(test)]
 #[path = "transparency_gamut_page_tests.rs"]
 mod transparency_gamut_page_tests;
+
+#[cfg(test)]
+#[path = "history_log_page_tests.rs"]
+mod history_log_page_tests;

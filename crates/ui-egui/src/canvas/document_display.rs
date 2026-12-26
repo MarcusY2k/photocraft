@@ -289,7 +289,7 @@ pub(crate) fn fit_margin_px(app: &PhotocraftApp, idx: usize) -> f32 {
 /// How thick the scroll bars along the canvas's bottom and right edges are, in points; 0 when the screen mode hides
 /// them. Document chrome draws them `size.icon.md` thick, with no margin.
 pub(crate) fn scroll_bar_thickness(app: &PhotocraftApp, ui: &egui::Ui) -> f32 {
-    if app.ui.view.hides_chrome() { 0.0 } else { craft::ui::runtime::env::Env::of(ui).tokens.tokens().size.icon.md }
+    if app.ui.view.shows_scrollbars() { craft::ui::runtime::env::Env::of(ui).tokens.tokens().size.icon.md } else { 0.0 }
 }
 
 /// Stops a tool's auto-pan at the visible image edge while keeping the stored view in whole-canvas coordinates.
@@ -652,6 +652,12 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
         let current = app.session.documents().get(idx).map(|state| std::sync::Arc::clone(&state.doc));
         let doc = current.as_ref().unwrap_or(doc);
         let size = PixelSize::new(doc.size.width, doc.size.height);
+        // A channel view or mask tint composites the drawn value again on the CPU, whatever draws the picture.
+        let overlay_started = crate::gpu_canvas::now_ms();
+        let overlay = OverlayPrep::new(app, ctx, idx, output, live.as_ref());
+        if overlay.is_some() {
+            picture_cost(ctx, &mut picture_ms, "overlay", overlay_started);
+        }
         // The picture is prepared after the controls, so a gradient's live proposal shows in the pass that made it.
         let picture_started = crate::gpu_canvas::now_ms();
         let picture = gpu_ok
@@ -675,7 +681,15 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
         let baked = cells.filter(|_| !pattern).and_then(|(cell, colors)| BakedChecker::of(&space.view, ppp, cell, colors));
         let prepared = match picture {
             Some(picture) => Some(Prepared::Gpu(picture)),
-            None => CompositePrep::over_checker(app, ctx, idx, output, live.as_ref(), baked, cells.is_some()).map(Prepared::Cpu),
+            None => {
+                // A mapped picture has no pixels past the document, and an overlay lies on the whole of it.
+                // The pixel grid reads the picture in document pixels where the zoom on screen (a zoom ease may run
+                // between the stored one and the target) is past its own threshold.
+                let grid_reads = app.ui.view.shows(app.ui.view.show.pixel_grid) && craft::ui::canvas_controls::PixelGrid::shows_at(space.zoom_device());
+                let whole = pattern || crate::crop_ui::shows_beyond_canvas(app) || overlay.is_some() || grid_reads;
+                let shown = (!whole).then(|| (view.zoom, super::textures::redraw_focus(&given, &drawn)));
+                CompositePrep::in_view_over_checker(app, ctx, idx, output, live.as_ref(), shown, (baked, cells.is_some())).map(Prepared::Cpu)
+            }
         };
         release_unmixed(app, ctx, (doc.id, output), prepared.as_ref());
         if let Some(prepared) = &prepared {
@@ -688,18 +702,17 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
         let grid_prep = (app.ui.view.shows(app.ui.view.show.pixel_grid) && (baked_grid || matches!(prepared, Some(Prepared::Gpu(_)))))
             .then(|| CompositePrep::new(app, ctx, idx, output, live.as_ref().filter(|_| matches!(prepared, Some(Prepared::Cpu(_))))))
             .flatten();
-        // A channel view or mask tint composites the drawn value again on the CPU, whatever draws the picture.
-        let overlay_started = crate::gpu_canvas::now_ms();
-        let overlay = OverlayPrep::new(app, ctx, idx, output, live.as_ref());
-        if overlay.is_some() {
-            picture_cost(ctx, &mut picture_ms, "overlay", overlay_started);
-        }
         // The canvas edge isn't outlined while the pixels past it show (Photoshop's crop preview), nor while the Crop
         // tool hides everything outside its box (Show Cropped Area off). Both belong to the active document's frame.
         let cropped = app.session.active_index() == Some(idx);
         let beyond = cropped && crate::crop_ui::shows_beyond_canvas(app);
         let edge = border == PageBorder::Line && !beyond && !(cropped && crate::crop_ui::hides_canvas_edge(app));
         let region = beyond.then(|| crate::crop_ui::frame(app)).flatten().map(|frame| {
+            // An upright frame previews the pixels its crop keeps; a turned one all that it touches.
+            if frame.angle == 0.0 {
+                let [x, y, width, height] = crate::crop_ui::kept_pixels(frame.rect);
+                return PixelRect::new(x as i32, y as i32, (x + width) as i32, (y + height) as i32);
+            }
             let r = frame.turned_bounds();
             PixelRect::new(r.x0.floor() as i32, r.y0.floor() as i32, r.x1.ceil() as i32, r.y1.ceil() as i32)
         });
@@ -709,6 +722,8 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
             let one = photocraft_compose::Buffer::filled(DRect::from_xywh(0, 0, 1, 1), [c[0], c[1], c[2], 1.0]);
             super::display::display_image(display.as_deref(), &one).pixels.first().copied()
         });
+        // The layers' pixels in that region: the picture itself ends at the canvas.
+        let past_canvas = super::crop_past_canvas::shapes(app, ctx, host, output, &space.view, region.filter(|_| !pattern));
         let app: &PhotocraftApp = app;
         let (gpu, composite) = match prepared {
             Some(Prepared::Gpu(picture)) => (Some(picture), None),
@@ -717,7 +732,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
         };
         let overlay = overlay.map(|prep| prep.source(app));
         let bounds = gpu.as_ref().map(GpuPicture::bounds).or_else(|| composite.as_ref().map(|c| c.bounds())).unwrap_or_else(|| doc.bounds());
-        let mapping = (bounds != doc.bounds()).then(|| placement(bounds));
+        let mapping = (bounds != doc.bounds() || composite.as_ref().is_some_and(|c| c.is_part())).then(|| placement(bounds));
         let frame = Frame { checker: checker.as_ref(), edge, mapping, pattern, region, region_fill };
         if let Some(picture) = &gpu {
             let under = cells.map(|(cell, [light, dark])| CheckerUnder {
@@ -747,6 +762,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
             display.show_at(ui, body.rect);
             picture_cost(ctx, &mut picture_ms, "overlay display", started);
         }
+        space.paint_picture(ctx, past_canvas);
         // The moving pixels over the document, which hides the layer they come from, and under the controls.
         if !crate::transform_tool::live_mask_drawn(app) {
             space.paint_picture(ctx, transform_picture);
@@ -812,7 +828,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
     if !measuring
         && primary
         && app.session.active_index() == Some(idx)
-        && app.ui.transform.as_ref().is_some_and(|transform| transform.canvas_focus_pending)
+        && (app.ui.transform.as_ref().is_some_and(|transform| transform.canvas_focus_pending) || app.canvas_tools.crop.canvas_focus_pending)
         && !app.dialog_open()
         && !ctx.any_popup_open()
         && !overlay_blocks_transform_focus(ctx)
@@ -833,6 +849,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, view: &mut View, 
         if let Some(transform) = app.ui.transform.as_mut() {
             transform.canvas_focus_pending = false;
         }
+        app.canvas_tools.crop.canvas_focus_pending = false;
     }
     let response = hosted.unwrap_or_default();
     // The host also echoes the canvas's view (for example when rulers inset its rect). Only an actual tool
@@ -1027,7 +1044,7 @@ fn canvas_controls(
         crate::blur_pins::overlay(app, ui, rect);
     }
     let doc = app.session.documents()[host.idx].doc.id;
-    if let Some(shown) = crate::vector_ui::overlay::show_paths(app, ui, rect, doc) {
+    if let Some(shown) = crate::vector_ui::overlay::show_paths(app, ui, rect, doc, &space.view) {
         let frame = craft::ui::runtime::pointer::frame(ui.ctx());
         let pointer = crate::direct_select::edits::PassPointer::of(&frame, &space.view);
         crate::direct_select::edits::apply(app, &shown.output, &shown.refs, app.ui.tool, frame.mods, pointer);
@@ -1072,7 +1089,7 @@ fn canvas_controls(
     // The task bars float above everything, so they stay inside the canvas short of the scroll bars: a bar that slides
     // over a crop frame larger than the view would otherwise sit on the horizontal bar and take its presses (#16231).
     let mut bar_area = rect;
-    if !app.ui.view.hides_chrome() {
+    if app.ui.view.shows_scrollbars() {
         let thickness = scroll_bar_thickness(app, ui);
         bar_area.max -= egui::vec2(thickness, thickness);
         let size = app.session.documents()[host.idx].doc.size;

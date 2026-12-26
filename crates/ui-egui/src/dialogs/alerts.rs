@@ -153,6 +153,8 @@ fn warning_pref(prompt: &StandardPrompt) -> Option<&'static str> {
         Some(assign_profile_layers_alert::PREF)
     } else if prompt.tag_as::<convert_layers_filters_prompt::ConvertLayersFilters>().is_some() {
         Some(convert_layers_filters_prompt::PREF)
+    } else if prompt.tag_as::<super::flatten_hidden_alert::FlattenHidden>().is_some() {
+        Some(super::flatten_hidden_alert::PREF)
     } else if matches!(prompt.tag_as::<NoteQuestion>(), Some(NoteQuestion::Delete { .. })) {
         Some(DELETE_NOTE_PREF)
     } else if prompt.tag_as::<replace_layer_mask_prompt::ReplaceMask>().is_some() {
@@ -209,7 +211,8 @@ pub(crate) fn preferences_warning_once(app: &mut PhotocraftApp, message: impl In
 }
 
 /// Whether the warning reset restored the question remembered as `pref`: its box then starts ticked, once. For the
-/// questions drawn outside the dialog host, which [`feed_restored_warning`] does not reach.
+/// questions drawn outside the dialog host, which [`feed_restored_warning`] does not reach, and for an answer that
+/// arrives before that feed ran.
 pub(crate) fn take_restored(app: &mut PhotocraftApp, pref: &str) -> bool {
     let restored = app.session.prefs().dialogs.get(pref).and_then(|value| value.get(WARNING_DIALOG_RESTORED)).and_then(Value::as_bool) == Some(true);
     if restored {

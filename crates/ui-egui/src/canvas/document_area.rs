@@ -72,6 +72,7 @@ pub(crate) fn each_pass(app: &mut PhotocraftApp, ctx: &egui::Context) {
     crate::transform_tool::poll_preview(app, ctx);
     crate::cas_transform::tick(app, ctx);
     crate::background_redraw::poll_all(app);
+    super::drag_picture::each_pass(app, ctx);
     crate::layer_transfer::prepare(app, ctx);
     // Pen pressure/tilt for the tools' events (mouse = 1.0), unless Preferences › Tools › Use Tablet Pressure is off;
     // the pen's eraser end selects the Eraser.
@@ -154,12 +155,13 @@ pub(crate) fn arranged_view_cells(app: &PhotocraftApp, rect: Rect) -> Option<Vec
     Some(panes.into_iter().map(|(key, d, cell)| (CanvasHost { view: key.view, ..CanvasHost::main(d) }, d, cell)).collect())
 }
 
-/// The heights of a pane's tab bar (a tab's, or a title's with Large Tabs on) and of its status bar.
+/// The heights of a pane's tab bar (a tab's, or a title's with Large Tabs on) and of its status bar, 0 in the screen
+/// modes that show none.
 fn pane_bar_heights(app: &PhotocraftApp) -> (f32, f32) {
     StyleCx::with_root(app.ctx(), |cx| {
         let size = &cx.tokens.size.bar;
         let tabs = if crate::prefs_ui::large_tabs(app) { size.title } else { size.tab };
-        (tabs, size.status)
+        (tabs, if app.ui.view.shows_status_bar() { size.status } else { 0.0 })
     })
 }
 
@@ -456,6 +458,10 @@ mod arrange_closed_pane_tests;
 #[cfg(test)]
 #[path = "arrange_keeps_zoom_tests.rs"]
 mod arrange_keeps_zoom_tests;
+
+#[cfg(test)]
+#[path = "document_tab_consolidate_enabled_tests.rs"]
+mod document_tab_consolidate_enabled_tests;
 
 #[cfg(test)]
 #[path = "status_bar_in_document_area_tests.rs"]

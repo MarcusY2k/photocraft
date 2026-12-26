@@ -89,7 +89,9 @@ pub(crate) fn install(
     let system = if frame.is_some() { SystemReader::start(move || wake.request_repaint()) } else { SystemReader::unwatched() };
     #[cfg(all(test, target_os = "linux"))]
     let watching = system.watching();
-    let mut spec = InstallSpec::new(ShellInfo::default().backend(Backend::from_env()), desktop).wheel(wheel).app_id(crate::os_window::app_id()).system(system);
+    // Tests place windows, which a Wayland session of the developer would not allow.
+    let backend = if cfg!(test) { Backend::X11 } else { Backend::from_env() };
+    let mut spec = InstallSpec::new(ShellInfo::default().backend(backend), desktop).wheel(wheel).app_id(crate::os_window::app_id()).system(system);
     if let Some(decision) = frame {
         spec = spec.frame(decision);
     }
@@ -110,6 +112,7 @@ pub(crate) fn install(
     ctx.add_plugin(crate::canvas::tools::PersonPress);
     ctx.add_plugin(crate::type_tool::WindowKeypadEnter);
     ctx.add_plugin(crate::shortcuts::WakeMainWindow);
+    ctx.add_plugin(crate::panels::preset_browser::TabAfterClick);
     match embed::install(ctx, spec, fonts) {
         Ok(_) => {
             #[cfg(all(test, target_os = "linux"))]

@@ -168,7 +168,20 @@ fn duplication() -> Vec<CommandSpec> {
 /// `layer.delete`: one layer, or every selected one. A group's step is named Delete Group (#17361).
 /// With `groupOnly` the group goes and its children take its place in the stack, the topmost
 /// one active; without it the group goes with its contents and the row below becomes active.
+/// `targetColors` in Quick Mask, as the Delete key asks: the colour channels are active afterwards, not the Quick Mask.
 fn delete_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let target_colors = p.get("targetColors").and_then(Value::as_bool).unwrap_or(false)
+        && s.active().is_some_and(|st| st.doc.quick_mask.is_some() && st.doc.mode != ColorMode::Multichannel);
+    if !target_colors {
+        return remove_layers(s, p);
+    }
+    let before = crate::channel_cmds::view_before_step(s);
+    let reply = remove_layers(s, p)?;
+    crate::channel_cmds::activate_colors_after_delete(s, before);
+    Ok(reply)
+}
+
+fn remove_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let group_only = p.get("groupOnly").and_then(Value::as_bool).unwrap_or(false);
     if crate::layer_multi_cmds::multi(s, p) {
         if group_only {
@@ -228,7 +241,7 @@ fn deletion_and_selection() -> Vec<CommandSpec> {
             "Delete Layer",
             ["Layer", "Delete"],
             None,
-            r##"{"layer":id?,"groupOnly":bool?=false} (no layer: every selected layer; groupOnly: delete one group and keep its contents in its place)"##,
+            r##"{"layer":id?,"groupOnly":bool?=false,"targetColors":bool?=false} (no layer: every selected layer; groupOnly: delete one group and keep its contents in its place; targetColors: in Quick Mask, make the colour channels active afterwards and hide the Quick Mask, as the Delete key does)"##,
             has_layer,
             delete_layer
         ),
@@ -271,13 +284,13 @@ fn order_and_clipping() -> Vec<CommandSpec> {
         cmd!("layer.arrange.bringToFront", "Bring to Front", ["Layer", "Arrange"], Some("Cmd+Shift+]"), r##"{"layer":id?}"##, has_layer, |s, p| arrange(
             s,
             p,
-            "Bring to Front",
+            "Bring To Front",
             i32::MAX
         )),
         cmd!("layer.arrange.sendToBack", "Send to Back", ["Layer", "Arrange"], Some("Cmd+Shift+["), r##"{"layer":id?}"##, has_layer, |s, p| arrange(
             s,
             p,
-            "Send to Back",
+            "Send To Back",
             i32::MIN
         )),
         cmd!(
@@ -338,7 +351,7 @@ fn masks() -> Vec<CommandSpec> {
                 set_mask_and_deselect(s, p, "Add Layer Mask", mask)
             }
         ),
-        cmd!("layer.layerMask.delete", "Delete", ["Layer", "Layer Mask"], None, r##"{"layer":id?}"##, has_layer, |s, p| set_mask(
+        cmd!("layer.layerMask.delete", "Delete", ["Layer", "Layer Mask"], None, r##"{"layer":id?}"##, crate::extra_cmds::has_mask, |s, p| set_mask(
             s,
             p,
             "Delete Layer Mask",
@@ -359,7 +372,7 @@ fn masks() -> Vec<CommandSpec> {
 /// Merge Down, Merge Group and Flatten Image.
 fn merging() -> Vec<CommandSpec> {
     vec![
-        cmd!("layer.mergeDown", "Merge Down", ["Layer"], None, r##"{"layer":id?}"##, has_layer, |s, p| {
+        cmd!("layer.mergeDown", "Merge Down", ["Layer"], None, r##"{"layer":id?}"##, crate::layer_multi_cmds::can_merge_down, |s, p| {
             let id = layer_param(s, p)?;
             merge_down(s, id)
         }),
@@ -444,7 +457,7 @@ fn adjustments() -> Vec<CommandSpec> {
         "Adjustment Properties",
         [],
         None,
-        r##"{"layer":id?, …params of that adjustment kind, "historyName":"Reset"? (History state "Reset <kind>" instead of "Modify <kind> Layer")} (Levels, Curves: "eyedropper":{"point":"black|gray|white","at":[x,y],"size":1..101=1} or {"point",…,"color":[r,g,b] 0..1} = the Properties panel's Set Black/Neutral Gray/White Point, sampling the image below the layer, RGB and Grayscale (no gray) only; Vibrance: "eyedropper":{"point":"whiteBalance","at"|"color",…} = the White balance button, sets Temperature and Tint so the sample turns neutral and keeps Vibrance and Saturation, 8- and 16-bit RGB only)"##,
+        r##"{"layer":id?, …params of that adjustment kind, "historyName":"Reset"? (History state "Reset <kind>" instead of "Modify <kind> Layer")} (Levels, Curves: "eyedropper":{"point":"black|gray|white","at":[x,y],"size":1..101=1} or {"point",…,"color":[r,g,b] 0..1} = the Properties panel's Set Black/Neutral Gray/White Point, sampling the image below the layer: Levels in RGB, CMYK, Grayscale (no gray) and Lab (no gray), Curves in RGB and Grayscale (no gray) only; Vibrance: "eyedropper":{"point":"whiteBalance","at"|"color",…} = the White balance button, sets Temperature and Tint so the sample turns neutral and keeps Vibrance and Saturation, 8- and 16-bit RGB only)"##,
         has_layer,
         |s, p| {
             // The Properties panel's Reset of a Vibrance layer is a state of its own, "Reset <kind>" (#19660).
@@ -459,6 +472,14 @@ fn adjustments() -> Vec<CommandSpec> {
             }
             let p = &rest;
             let id = layer_param(s, p)?;
+            // Remember a changed Color Balance checkbox after the edit succeeds. A reset that leaves the
+            // checkbox alone (or an unrelated tone edit on an older layer) doesn't replace the session choice.
+            let color_balance_choice = match s.active().and_then(|d| d.doc.layer(id)).map(|l| &l.content) {
+                Some(LayerContent::Adjustment(Adjustment::ColorBalance { preserve_luminosity, .. })) => {
+                    p.get("preserveLuminosity").and_then(Value::as_bool).filter(|choice| choice != preserve_luminosity)
+                }
+                _ => None,
+            };
             let eyedropped = crate::adjust_params::layer_eyedropper(s, id, p)?;
             // Named after the layer's kind, with the label of its "New … Layer" state (#17623).
             let label = match s.active().and_then(|d| d.doc.layer(id)).map(|l| &l.content) {
@@ -498,6 +519,9 @@ fn adjustments() -> Vec<CommandSpec> {
                 };
                 Ok((crate::adjust_params::warnings(kind, p), preserve))
             })?;
+            if let Some(choice) = color_balance_choice {
+                s.edit_state.color_balance_preserve_luminosity = Some(choice);
+            }
             if let Some(preserve) = photo_filter_preserve {
                 s.edit_state.photo_filter_preserve_luminosity = Some(preserve);
             }

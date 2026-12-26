@@ -150,8 +150,8 @@ pub struct ShapeDynamics {
     /// Size jitter / control; `minimum` is Photoshop's Minimum Diameter.
     pub size: Dynamic,
     /// Tilt Scale, 0..2 (0–200 %): with the size control on Pen Tilt, how much a tilted pen
-    /// squashes the tip's height (before the tip angle is applied). At full tilt the height is
-    /// scaled by `1 − tiltScale / 2`, so 0 leaves the tip alone and 200 % flattens it.
+    /// stretches the tip's height (before the tip angle is applied): the height is scaled by
+    /// `1 + tiltScale × tilt / 90°`, the width is unchanged, and 0 leaves the tip alone.
     pub tilt_scale: f32,
     /// Angle jitter (fraction of ±180°) / control.
     pub angle: Dynamic,
@@ -656,6 +656,12 @@ pub struct BrushSettings {
     #[serde(skip)]
     #[plain_data(assume = "a pure conversion that captures only immutable values, set once per stroke")]
     pub target_color: Option<TargetColor>,
+    /// Transient: the stored value a colour takes, as equal R, G and B, for a stroke on one component of a Lab
+    /// or CMYK layer: no RGB colour gives those levels (#28557). See [`Self::stored_level`].
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[plain_data(assume = "a pure conversion that captures only immutable values, set once per stroke")]
+    pub component_level: Option<TargetColor>,
     /// Erase instead of paint.
     pub erase: bool,
     /// Paint beneath existing pixels; opaque pixels and transparency-locked layers are unchanged.
@@ -690,6 +696,12 @@ pub struct BrushSettings {
     /// the Brush in Indexed Color and Bitmap documents (#17557, #19259).
     #[serde(skip)]
     pub threshold_opacity: bool,
+    /// This opacity × selection works as a 50 % switch: below 0.5 a pixel is left alone, from 0.5
+    /// up it paints by its coverage alone, as at full opacity without a selection. `opacity` itself
+    /// is then 1, so the dabs take their full-opacity shape. Set for the Brush tips
+    /// `threshold_opacity` leaves out and for the Eraser in Indexed Color documents (#27097).
+    #[serde(skip)]
+    pub threshold_selection: Option<f32>,
     /// Pixels the stroke covers fully in Normal mode take [`photocraft_color::lab8`]'s stored levels in an 8-bit Lab
     /// target (#28550). Set for the Pencil; the other tools were not measured.
     #[serde(skip)]
@@ -739,6 +751,7 @@ impl Default for BrushSettings {
             color_cmyk: None,
             background: [1.0, 1.0, 1.0, 1.0],
             target_color: None,
+            component_level: None,
             erase: false,
             behind: false,
             mode: BlendMode::Normal,
@@ -751,6 +764,7 @@ impl Default for BrushSettings {
             aliased: false,
             square: false,
             threshold_opacity: false,
+            threshold_selection: None,
             lab8_levels: false,
             shape_dynamics: ShapeDynamics::default(),
             scattering: Scattering::default(),
@@ -777,6 +791,13 @@ impl BrushSettings {
     /// `c` as the stroke's target takes it: converted by `target_color`, or unchanged without one.
     pub fn on_target(&self, c: [f32; 4]) -> [f32; 4] {
         self.target_color.as_ref().map_or(c, |t| t.apply(c))
+    }
+
+    /// The value (0..1) every colour component stores for `c` instead of its own, with `component_level` set and
+    /// a mode that mixes stored values (Normal, Dissolve, Behind). The other modes blend through RGB and take `c`.
+    pub fn stored_level(&self, c: [f32; 4]) -> Option<f32> {
+        let level = self.component_level.as_ref().filter(|_| matches!(self.mode, BlendMode::Normal | BlendMode::Dissolve))?;
+        Some(level.apply(c)[0])
     }
 
     /// The brush tip's own name, apart from any preset name (#20184).
@@ -853,8 +874,9 @@ impl BrushSettings {
     }
 
     /// This brush (a preset) picked while `current` is the tool's brush: Smoothing is a tool
-    /// option, so it stays the tool's (Photoshop), a protected texture stays too, and so does every
-    /// section `current` has locked (the locks themselves are tool state and carry over).
+    /// option, so it stays the tool's ([`BrushPreset::picked_over`] restores a captured amount). A
+    /// protected texture stays too, and so does every section `current` has locked (the locks
+    /// themselves are tool state and carry over).
     pub fn picked_over(self, current: &BrushSettings) -> Self {
         let mut b = self.with_protected_texture(current);
         b.smoothing = current.smoothing.clone();
@@ -964,16 +986,20 @@ pub struct BrushPreset {
 pub struct PresetCaptures {
     /// Capture Brush Size in Preset. Off: picking the preset keeps the tool's size.
     pub size: bool,
-    /// Include Tool Settings: the options bar's mode, opacity, flow and pressure buttons. Off:
-    /// picking the preset keeps the tool's.
+    /// Include Tool Settings: the options bar's mode, opacity, flow, Smoothing amount and pressure
+    /// buttons. Off: picking the preset keeps the tool's.
     pub tool_settings: bool,
     /// Include Color: picking the preset sets the foreground colour to the brush's `color`.
     pub color: bool,
+    /// Include Pattern: the id of the library pattern the Pattern Stamp had when the preset was made. Picking the
+    /// preset with that tool makes it the tool's pattern again (#28230); `None` keeps the tool's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
 }
 
 impl Default for PresetCaptures {
     fn default() -> Self {
-        Self { size: true, tool_settings: true, color: false }
+        Self { size: true, tool_settings: true, color: false, pattern: None }
     }
 }
 
@@ -996,6 +1022,9 @@ impl BrushPreset {
         let mut b = b.picked_over(current);
         if !self.captures.tool_settings {
             b.keep_tool_settings(current);
+        } else if !current.locks.smoothing {
+            // Only the amount comes back; the other Smoothing options stay the tool's (#28235).
+            b.smoothing.amount = self.brush.smoothing.amount;
         }
         b
     }
@@ -1016,3 +1045,7 @@ impl BrushSettings {
 #[cfg(test)]
 #[path = "brush_preset_keeps_tool_options_tests.rs"]
 mod brush_preset_keeps_tool_options_tests;
+
+#[cfg(test)]
+#[path = "brush_preset_smoothing_tests.rs"]
+mod brush_preset_smoothing_tests;
