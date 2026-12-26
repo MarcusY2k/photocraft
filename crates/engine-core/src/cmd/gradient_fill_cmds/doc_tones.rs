@@ -4,7 +4,8 @@ use photocraft_color::{Color, ColorMode, SampleType};
 use photocraft_doc::Fill;
 use photocraft_io::gradient_bake;
 
-use super::{fill_in_mode, source_view};
+use super::source::converted;
+use super::source_view;
 use crate::Session;
 use crate::color_cmds::SwatchGray;
 
@@ -102,7 +103,7 @@ impl DocTones {
             return new;
         }
         let new = self.fill_except(new, &kept);
-        if fill_in_mode(new.clone(), ColorMode::Grayscale) == *old { old.clone() } else { new }
+        if converted(new.clone(), ColorMode::Grayscale) == *old { old.clone() } else { new }
     }
 }
 
