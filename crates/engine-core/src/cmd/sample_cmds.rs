@@ -162,7 +162,7 @@ pub fn average(px: &[[f32; 4]], mode: ColorMode, depth: SampleType) -> [f32; 4] 
 
 /// The document that renders what `which` samples: the whole document, or a copy with the layers
 /// it leaves out hidden. `active` is the active layer (`None`: Current Layer samples nothing).
-fn sampled_document(doc: &Document, active: Option<LayerId>, which: SampleLayers) -> Option<std::borrow::Cow<'_, Document>> {
+pub fn sampled_document(doc: &Document, active: Option<LayerId>, which: SampleLayers) -> Option<std::borrow::Cow<'_, Document>> {
     use std::borrow::Cow;
     match which {
         SampleLayers::All => return Some(Cow::Borrowed(doc)),
@@ -170,7 +170,8 @@ fn sampled_document(doc: &Document, active: Option<LayerId>, which: SampleLayers
             // The active layer on its own, as if it were the only layer: its pixels, not how its
             // group, blend mode or opacity show it in the composite.
             let mut layer = doc.layer(active?)?.clone();
-            layer.visible = true;
+            // A hidden layer is still read, a hidden group has nothing to read (#32953).
+            layer.visible |= !layer.is_group();
             layer.clipped = false;
             layer.opacity = 1.0;
             layer.fill_opacity = 1.0;
@@ -580,6 +581,25 @@ mod tests {
             let c = sample_color(&d, Some(gid), 1.5, 1.5, 1, which);
             assert!(close(c, [1.0, 0.0, 0.0, 1.0], 1.5 / 255.0), "{which:?}: {c:?}");
         }
+    }
+
+    /// #32953: Current Layer reads a visible group's contents and nothing of a hidden group. The hidden layer
+    /// itself is still read inside it.
+    #[test]
+    fn current_layer_reads_nothing_of_a_hidden_group() {
+        let mut d = doc(3, 3, ColorMode::Rgb, SampleType::U8, |_, _| [1.0; 4]);
+        let mut red = Layer::raster("red", d.pixel_format());
+        red.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 3, 3), &[1.0, 0.0, 0.0, 1.0]);
+        let red_id = red.id;
+        let group = Layer::group("group", vec![red]);
+        let gid = group.id;
+        d.layers.push(group);
+        let s = |d: &Document, id| sample_color(d, Some(id), 1.5, 1.5, 1, SampleLayers::Current);
+        assert_eq!(s(&d, gid), [1.0, 0.0, 0.0, 1.0]);
+        d.layer_mut(gid).unwrap().visible = false;
+        assert_eq!(s(&d, gid), [0.0; 4]);
+        d.layer_mut(red_id).unwrap().visible = false;
+        assert_eq!(s(&d, red_id), [1.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
