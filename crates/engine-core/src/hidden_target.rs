@@ -177,8 +177,15 @@ pub fn art_history_bits16_first(doc: &Document, id: LayerId) -> bool {
 }
 
 /// Is the layer shown: it and every group around it visible.
-fn shown(doc: &Document, id: LayerId) -> bool {
+pub(crate) fn shown(doc: &Document, id: LayerId) -> bool {
     doc.path_of(id).is_some_and(|path| (1..=path.len()).all(|n| path.get(..n).and_then(|p| doc.layer_at(p)).is_some_and(|l| l.visible)))
+}
+
+/// Whether the Eraser may paint `target` of `layer` whatever the groups around it: a group's mask or a smart object's
+/// filter mask, with the layer's own eye on (#28515). Pixels and the masks of other layers were not measured there and
+/// stay refused.
+fn eraser_ignores_hidden_parents(layer: &photocraft_doc::Layer, target: Target) -> bool {
+    layer.visible && matches!((&layer.content, target), (LayerContent::Group(_), Target::Mask) | (LayerContent::Smart(_), Target::FilterMask))
 }
 
 /// Whether the current target is an ordinary alpha channel whose own eye is off.
@@ -196,6 +203,9 @@ fn hidden_alpha(st: &DocState, index: usize) -> bool {
 /// Why command `id` with `params` must not run: a hidden layer, a hidden ordinary alpha channel
 /// the Eraser targets, or a Color Replacement target it can't recolour ([`color_replacement_target`]).
 pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
+    if id == "path.stroke" {
+        return path_stroke_hidden(s, params);
+    }
     let edit = is_edit(id, params);
     if !edit && !GATED.contains(&id) {
         return None;
@@ -220,14 +230,14 @@ pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
         return Some(why);
     }
     let target = target_of(&params);
+    let eraser = matches!(id, "paint.stroke" | "paint.pencil")
+        && params.get("erase").and_then(Value::as_bool) == Some(true)
+        && !params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("clear"));
     // The painting tools and Move follow a channel target as before; the commands #10476 gates
     // (filters, Fill, Stroke, Cut, Clear) only when they act on the target in their params (#10476 review).
     let on_channel = if edit { acts_on_channel(id, &params) } else { crate::channel_cmds::is_channel_target(&params) };
     if on_channel {
         if let Target::Alpha(index) = target {
-            let eraser = matches!(id, "paint.stroke" | "paint.pencil")
-                && params.get("erase").and_then(Value::as_bool) == Some(true)
-                && !params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("clear"));
             return (eraser && hidden_alpha(st, index)).then_some(ERASER_ALPHA_HIDDEN);
         }
         return None;
@@ -236,7 +246,7 @@ pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
         return None;
     }
     let layer = st.doc.layer(layer_of(s, id, &params)?)?;
-    let visible = if edit { layer.visible } else { shown(&st.doc, layer.id) };
+    let visible = if edit { layer.visible } else { shown(&st.doc, layer.id) || (eraser && eraser_ignores_hidden_parents(layer, target)) };
     if visible || (DRAWS_OVER_NON_PIXELS.contains(&id) && !matches!(layer.content, LayerContent::Raster(_))) {
         return None;
     }
@@ -249,7 +259,7 @@ pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
         // Indexed and Bitmap documents and Erase to History were not measured (#12850): they keep the
         // generic hidden refusal.
         "paint.historyBrush"
-            if target == Target::Pixels
+            if (target == Target::Pixels || (target == Target::Mask && history_brush_mask_measured(layer)))
                 && !matches!(st.doc.mode, photocraft_doc::ColorMode::Indexed | photocraft_doc::ColorMode::Bitmap)
                 && params.get("eraseToHistory").and_then(Value::as_bool) != Some(true) =>
         {
@@ -262,10 +272,29 @@ pub fn refusal(s: &Session, id: &str, params: &Value) -> Option<&'static str> {
     })
 }
 
+/// Why Stroke Path with `params` must not run: the pixels of a layer whose own eye is off (#29335), with
+/// every tool. Only that was measured: a layer hidden by its group, and a targeted mask, alpha channel
+/// or Quick Mask, keep today's behaviour, in which the tools that run their own command refuse a
+/// hidden target there and the Brush, Pencil and Eraser paint.
+fn path_stroke_hidden(s: &Session, params: &Value) -> Option<&'static str> {
+    let params = crate::channel_cmds::inject_target(s, "path.stroke", params.clone());
+    if target_of(&params) != Target::Pixels {
+        return None;
+    }
+    let layer = s.active()?.doc.layer(crate::commands::layer_param(s, &params).ok()?)?;
+    (!layer.visible).then_some(HIDDEN)
+}
+
 /// Whether the Art History Brush's measured mask texts (#18337) apply to `layer`'s raster mask: an enabled mask on a
 /// layer that is not a group. A group's mask and a disabled mask keep the shared texts (not measured).
 pub fn art_history_mask_measured(layer: &photocraft_doc::Layer) -> bool {
     !layer.is_group() && layer.mask.as_ref().is_some_and(|mask| mask.enabled)
+}
+
+/// Whether the History Brush's hidden and locked texts (#28462) apply to `layer`'s raster mask: an enabled mask on a
+/// pixel layer. Disabled masks and the masks of other layer kinds keep the shared texts (not measured).
+pub fn history_brush_mask_measured(layer: &photocraft_doc::Layer) -> bool {
+    matches!(layer.content, photocraft_doc::LayerContent::Raster(_)) && layer.mask.as_ref().is_some_and(|mask| mask.enabled)
 }
 
 /// A filter mask and the unmeasured colour modes keep the ordinary hidden-layer error.
