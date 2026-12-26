@@ -10,7 +10,7 @@ fn document(mode: &str) -> Session {
     s
 }
 
-/// A Multichannel document with only its Cyan ink left, every ink still targeted as the conversion leaves it.
+/// A Multichannel document with only its Cyan ink left, deleted down from the three the conversion leaves targeted together.
 fn one_ink_all_targeted() -> Session {
     let mut s = document("rgb");
     s.execute("image.mode.multichannel", json!({})).unwrap();
@@ -68,7 +68,8 @@ fn a_call_that_names_no_channel_keeps_its_own_error() {
 #[test]
 fn the_only_ink_is_refused_for_that_reason_while_every_ink_is_targeted() {
     let mut s = one_ink_all_targeted();
-    assert!(s.active().unwrap().channel_view.all_inks);
+    // One ink is a single target, not every ink of several, so no "every ink" state is left to refuse for another reason.
+    assert!(!s.active().unwrap().channel_view.all_inks);
     assert_refused(&mut s, json!({}));
 }
 
@@ -127,7 +128,9 @@ fn a_delete_without_a_channel_leaves_a_floating_selection_floating() {
     s.execute("image.mode.multichannel", json!({})).unwrap();
     s.execute("channel.delete", json!({"channel": "Yellow"})).unwrap();
     s.execute("channel.mergeSpot", json!({"channel": "Magenta"})).unwrap();
-    s.execute("channel.target", json!({"channel": "composite"})).unwrap();
+    // The lone ink stands in for the composite, so the composite target is that ink; the layer mask is a target that is no channel.
+    s.execute("layer.layerMask.revealAll", json!({})).unwrap();
+    s.execute("channel.target", json!({"channel": "mask"})).unwrap();
     s.execute("select.rect", json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
     s.execute("select.float", json!({"dx": 1})).unwrap();
     assert!(s.active().unwrap().floating.is_some(), "select.float made a floating piece");
