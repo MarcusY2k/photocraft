@@ -129,7 +129,7 @@ fn an_emptied_layer_comes_back_on_escape_and_a_click_outside() {
         crate::canvas::testing::key(&mut app, Key::A, Modifiers::COMMAND);
         crate::canvas::testing::key(&mut app, Key::Backspace, Modifiers::NONE);
         assert_eq!(text_of(&app, id), "", "{how}: the text is deleted");
-        assert_eq!(rows(&app).len(), before.len() + 1 + usize::from(styled), "{how}: the style is a step of its own");
+        assert_eq!(rows(&app).len(), before.len() + 1, "{how}: the style shares the edit's state");
         match how {
             "Escape" => crate::canvas::testing::key(&mut app, Key::Escape, Modifiers::NONE),
             "click outside" => super::mask_replace_selection_tests::click(&mut app, 380.0, 20.0, Modifiers::NONE),
@@ -188,6 +188,12 @@ fn a_recording_keeps_nothing_of_a_discarded_edit() {
     }
 }
 
+/// A change of its own in the open edit: a state of the edit's with a key of its own, so it does not join the typing's state.
+fn own_row(app: &mut PhotocraftApp, id: LayerId) {
+    let key = format!("{}-1", app.ui.text_edit.as_ref().expect("an edit is open").session);
+    app.run("type.edit", json!({"layer": id.0, "antialias": "none", "coalesce": key})).unwrap();
+}
+
 /// A History step the user made during a discarded edit goes with the edit: left alone in a recorded action it would take
 /// back whatever state the playback document is in (#33088).
 #[test]
@@ -200,7 +206,7 @@ fn a_recording_keeps_no_history_step_the_user_made_in_a_discarded_edit() {
     super::commit_tests::edit_active(&mut app);
     crate::canvas::testing::key(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
     crate::canvas::testing::key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE);
-    super::toggle_char_style(&mut app, super::CharToggle::FauxBold);
+    own_row(&mut app, id);
     app.run("history.stepBackward", json!({})).unwrap();
     crate::canvas::testing::key(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
     assert!(app.ui.text_edit.is_none(), "the session ended");
@@ -218,7 +224,7 @@ fn a_taken_part_of_a_discarded_edit_keeps_only_the_steps_back_it_has_states_for(
     crate::canvas::testing::key(&mut app, egui::Key::A, egui::Modifiers::COMMAND);
     crate::canvas::testing::key(&mut app, egui::Key::Backspace, egui::Modifiers::NONE);
     let action = app.run("actions.record", json!({"name": "Rec"})).unwrap()["index"].clone();
-    super::toggle_char_style(&mut app, super::CharToggle::FauxBold);
+    own_row(&mut app, id);
     app.run("actions.toggle", json!({"action": action, "enabled": true})).unwrap();
     super::mask_replace_selection_tests::click(&mut app, 380.0, 20.0, egui::Modifiers::NONE);
     assert!(app.ui.text_edit.is_none(), "the session ended");
@@ -489,8 +495,7 @@ fn commit_recognizes_either_surviving_type_row() {
     }
 }
 
-/// The ⇧⌘ style keys are one step per press for the same reason; the commit must not add an empty
-/// state after them either.
+/// A ⇧⌘ style key opens the session's step; the commit must not add an empty state after it.
 #[test]
 fn a_styled_session_ends_with_its_own_step_and_no_empty_one() {
     let (mut app, id) = app();
@@ -498,7 +503,7 @@ fn a_styled_session_ends_with_its_own_step_and_no_empty_one() {
     let before = history(&app);
     super::toggle_char_style(&mut app, super::CharToggle::FauxBold);
     let styled = history(&app);
-    assert_eq!(styled.len(), before.len() + 1, "the style key is its own step, in {styled:?}");
+    assert_eq!(styled.len(), before.len() + 1, "the style key opens the step, in {styled:?}");
     crate::type_tool::commit(&mut app);
     assert_eq!(history(&app), styled, "ending the session adds no state of its own");
 }
@@ -566,7 +571,7 @@ fn an_unchanged_edit_ended_by_a_layers_panel_click_on_another_layer_records_one_
     click_into(&mut app, id);
     let before = history(&app);
     // The panel's order: commit first, then select.
-    crate::type_tool::commit_before_selecting(&mut app, &[other.0]);
+    crate::type_tool::commit_before_selecting(&mut app, &[other.0], false);
     app.run("layer.select", json!({"layer": other.0})).unwrap();
     assert_eq!(app.session.active().unwrap().active_layer, Some(other));
     ended(&app, id, &before, "click on another layer's row");
@@ -579,7 +584,7 @@ fn a_layers_panel_click_on_the_edited_layers_row_records_one_state() {
     let (mut app, id) = app();
     click_into(&mut app, id);
     let before = history(&app);
-    crate::type_tool::commit_before_selecting(&mut app, &[id.0]);
+    crate::type_tool::commit_before_selecting(&mut app, &[id.0], false);
     ended(&app, id, &before, "click on the edited layer's row");
 }
 
