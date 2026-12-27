@@ -8,6 +8,10 @@ use photocraft_doc::{LayerContent, LayerId};
 use super::*;
 use crate::app::framework::BuildApp;
 
+// The glyph from the panel's font (#30288) is tested next to the recent one.
+#[path = "glyphs_insert_font_tests.rs"]
+mod insert_font_tests;
+
 fn double_click_recent(h: &mut Harness<'static, Box<PhotocraftApp>>, name: &str) {
     // By its role: the tooltip of a cell the pointer rests on has the same label.
     let at = h.get_by_role_and_label(egui::accesskit::Role::ListItem, name).rect().center();
@@ -65,8 +69,8 @@ fn a_recent_glyph_is_a_run_in_its_own_font() {
     // Also where its font is the one picked in the panel.
     let app = h.state_mut();
     app.run("type.insertText", json!({"layer": layer, "text": "a", "at": 0, "font": "Inter", "fontStyle": "Regular"})).unwrap();
-    app.ui.type_panels.glyph_face = Some(("Glyph Probe".into(), "Bold".into()));
     let ed = app.ui.text_edit.as_mut().expect("the edit goes on");
+    app.ui.type_panels.glyph_edit_face = Some((ed.session.clone(), ("Glyph Probe".into(), "Bold".into())));
     (ed.anchor, ed.caret) = (0, 2);
     h.run_steps(40);
     assert_eq!(runs(&h).len(), 2, "a selection with two fonts");

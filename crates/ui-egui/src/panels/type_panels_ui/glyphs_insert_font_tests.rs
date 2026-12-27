@@ -73,7 +73,9 @@ fn a_glyph_goes_in_with_the_font_the_panel_shows() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
 
     // A font picked in the panel: a run of its own, and one history state for the text and its font.
-    h.state_mut().ui.type_panels.glyph_face = Some(("Inter".into(), "Bold".into()));
+    let app = h.state_mut();
+    let session = app.ui.text_edit.as_ref().expect("the edit goes on").session.clone();
+    app.ui.type_panels.glyph_edit_face = Some((session, ("Inter".into(), "Bold".into())));
     insert_dollar(&mut h, 1, 1);
     let after = runs(&h);
     assert_eq!(after.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), ["a", "$", "b"]);

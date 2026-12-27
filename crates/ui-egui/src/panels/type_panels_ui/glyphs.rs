@@ -34,19 +34,33 @@ fn in_category(c: char, category: &str) -> bool {
 }
 
 impl GlyphSource for PhotoGlyphs {
-    /// The face's mapped characters in the category; the engine lists no unencoded glyphs.
+    /// The face's mapped characters in the category. The entire font also has every other glyph but glyph 0: the
+    /// spaces with a glyph of their own as characters, then the glyphs text has no character for, by id (#30302).
     fn cells(&self, family: &str, style: &str, category: &str) -> Vec<GlyphCell> {
         let st = char_style_for(family, style);
-        let charmap = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner()).fonts.charmap_for_style(&st);
-        charmap.into_iter().filter(|c| category == CATEGORIES[0] || in_category(*c, category)).map(GlyphCell::Char).collect()
+        let mut eng = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
+        let mut chars = eng.fonts.charmap_for_style(&st);
+        if category != CATEGORIES[0] {
+            drop(eng);
+            return chars.into_iter().filter(|c| in_category(*c, category)).map(GlyphCell::Char).collect();
+        }
+        let unlisted = photocraft_text::glyphs::unlisted_glyphs(&mut eng, &st);
+        drop(eng);
+        chars.extend(unlisted.iter().filter_map(|(_, c)| *c));
+        chars.sort_unstable();
+        let unencoded = unlisted.into_iter().filter(|(_, c)| c.is_none()).map(|(id, _)| GlyphCell::Glyph(id));
+        chars.into_iter().map(GlyphCell::Char).chain(unencoded).collect()
     }
 
     fn glyph(&self, family: &str, style: &str, cell: GlyphCell, px: u32) -> Option<egui::ColorImage> {
-        let GlyphCell::Char(c) = cell else { return None };
         let st = char_style_for(family, style);
         let (n, alpha) = {
             let mut eng = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
-            photocraft_text::glyphs::preview(&mut eng, &st, c, px)
+            match cell {
+                GlyphCell::Char(c) => photocraft_text::glyphs::preview(&mut eng, &st, c, px),
+                GlyphCell::Glyph(id) => photocraft_text::glyphs::preview_glyph(&mut eng, &st, id, px)?,
+                _ => return None,
+            }
         };
         if n == 0 {
             return None;
@@ -66,24 +80,60 @@ impl GlyphSource for PhotoGlyphs {
     }
 }
 
-/// What the panel shows of the app: the font of the type being edited or of the active type layer, whether a text
-/// edit is open, and the recent glyphs, which change without a command when there is no edit.
+/// What the panel shows of the app: the font ([`face`]), whether a text edit is open, and the recent glyphs, which
+/// change without a command when there is no edit.
 pub(crate) fn panel_key(app: &PhotocraftApp) -> ((String, String), bool, &[RecentGlyph]) {
     (face(app), can_insert(app), &app.ui.type_panels.glyph_settings.recent)
 }
 
-/// Font family and style the panel shows: its own choice, else the font at the caret or the selection's start,
-/// or without a text edit the layer's first. The style is the engine's untranslated `fontStyle`, as in the panel's
-/// style list.
+/// Font family and style the panel shows: a choice made during the running text edit, else the font at the caret or
+/// the selection's start of the type being edited, or without a text edit the first of the type layer a choice would
+/// change, else the Type tool's font.
+/// The style is the face's own name, never translated: a choice hands it to the engine.
 fn face(app: &PhotocraftApp) -> (String, String) {
-    // PLAN: assumed `TypePanelsUi.glyph_face: Option<(String, String)>` (panels-w42), the panel's own pick.
-    if let Some((family, style)) = &app.ui.type_panels.glyph_face {
-        return (family.clone(), if style.is_empty() { "Regular".into() } else { style.clone() });
+    if let (Some(ed), Some((session, face))) = (&app.ui.text_edit, &app.ui.type_panels.glyph_edit_face)
+        && ed.session == *session
+    {
+        return face.clone();
     }
     if let Some((st, _)) = type_tool::styles_at(app) {
         return font_of(&st);
     }
-    (photocraft_text::fonts::DEFAULT_FAMILY.into(), "Regular".into())
+    let or = |name: &str, default: &str| if name.is_empty() { default.to_string() } else { name.to_string() };
+    let tool = &app.ui.tool_options;
+    (or(&tool.type_font, photocraft_text::fonts::DEFAULT_FAMILY), or(&tool.type_style, "Regular"))
+}
+
+/// Applies a font chosen in the panel, `was` being the face it showed before: to the selected type layers as one
+/// history state, which new type keeps too, or without one to the Type tool (#30291). While text is edited it only
+/// changes what the panel shows.
+fn choose_face(app: &mut PhotocraftApp, was: &(String, String), (family, style): (String, String)) {
+    if family != was.0 {
+        photocraft_text::served::request(&family);
+    }
+    if let Some(ed) = &app.ui.text_edit {
+        app.ui.type_panels.glyph_edit_face = Some((ed.session.clone(), (family, style)));
+        return;
+    }
+    // Only what was chosen: the layers keep the other, which can differ from layer to layer.
+    let mut props = json!({});
+    if family != was.0 {
+        props["font"] = json!(family);
+    }
+    if style != was.1 {
+        props["fontStyle"] = json!(style);
+    }
+    if props == json!({}) {
+        return;
+    }
+    if type_tool::formatting_params(app).is_none() {
+        type_tool::apply_defaults(app, &props);
+        return;
+    }
+    if let Err(e) = type_tool::apply_to_target(app, props) {
+        app.ui.status = e;
+        app.ui.status_error = true;
+    }
 }
 
 /// The family and style of `st`, as the panel names them.
@@ -99,7 +149,8 @@ fn can_insert(app: &PhotocraftApp) -> bool {
 
 /// The `glyphs` registry body.
 pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let (mut family, mut style) = face(app);
+    let was = face(app);
+    let (mut family, mut style) = was.clone();
     let can = can_insert(app);
     let families = type_tool::families_unless_scanning();
     let styles = type_tool::styles_unless_scanning(&family);
@@ -120,12 +171,20 @@ pub(crate) fn body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         {
             style.clone_from(other);
         }
-        app.ui.type_panels.glyph_face = Some((family, style));
+        choose_face(app, &was, (family, style));
     }
-    if let Some(GlyphCell::Char(c)) = out.activated {
-        // A recent glyph goes in with the font it was picked from (#30286), any other with the panel's.
-        let font = out.font.as_ref().map(|font| (font.family.as_str(), font.style.as_str()));
-        insert(app, &c.to_string(), font, out.recent);
+    match out.activated {
+        Some(GlyphCell::Char(c)) => {
+            // A recent glyph goes in with the font it was picked from (#30286), any other with the panel's.
+            let font = out.font.as_ref().map(|font| (font.family.as_str(), font.style.as_str()));
+            insert(app, &c.to_string(), font, out.recent);
+        }
+        // An insertion takes a character, and this glyph has none that text can hold.
+        Some(GlyphCell::Glyph(_)) => {
+            app.ui.status_error = true;
+            app.ui.status = tl!("This glyph has no character that can be inserted into text").into();
+        }
+        _ => {}
     }
 }
 
@@ -173,8 +232,12 @@ pub(crate) fn insert(app: &mut PhotocraftApp, g: &str, font: Option<(&str, &str)
 }
 
 #[cfg(test)]
-#[path = "glyphs_insert_font_tests.rs"]
-mod insert_font_tests;
+#[path = "glyphs_font_choice_tests.rs"]
+mod font_choice_tests;
+
+#[cfg(test)]
+#[path = "glyphs_unencoded_tests.rs"]
+mod unencoded_tests;
 
 #[cfg(test)]
 mod tests {
