@@ -356,7 +356,7 @@ impl Landing {
 
 /// `layer.setPosition`: moves the layer (the named one, else the active one) so that the `anchor`
 /// point of its bounds lands on the document point (`x`, `y`) (#11265). The bounds are the layer's
-/// pixels as stored, measured as Align does ([`crate::damage::align_bounds`]: a shape partly off
+/// own pixels, measured as Align does ([`crate::damage::align_bounds`]: a shape partly off
 /// the canvas by its whole extent, not by its render clipped to the canvas), a group's the union
 /// of its children's, with layer effects, masks and a clipping base not applied. The delta is
 /// worked out here, from the document as it is now, and the move itself is [`translate`]'s, so
@@ -967,18 +967,25 @@ pub(crate) fn wrap_path(path: &photocraft_doc::Path, dx: i32, dy: i32, tile: pho
     }
     // Intersect/subtract/exclude copies would flatten into one Boolean and hide a seam. Keep
     // the raw delta; only Combine/Join can be unioned as wrap-zone copies.
-    let simple = !path.inverted && path.subpaths.iter().all(|s| matches!(s.op, photocraft_doc::PathOp::Combine | photocraft_doc::PathOp::Join));
+    // A first subpath stored as exclude (a traced selection outline) is applied as combine.
+    use photocraft_doc::PathOp::{Combine, Exclude, Join};
+    let simple = !path.inverted && path.subpaths.iter().enumerate().all(|(i, s)| matches!(s.op, Combine | Join) || (i == 0 && s.op == Exclude));
     if !simple {
         return path.transform(&a);
     }
     let mut outside = Vec::new();
     let mut inside = Vec::new();
-    for sub in &path.subpaths {
+    for (i, sub) in path.subpaths.iter().enumerate() {
         let one = photocraft_doc::Path { subpaths: vec![sub.clone()], fill_rule: path.fill_rule, inverted: false };
         if path_overlaps_tile(&one, tile) {
             inside.push(sub.clone());
         } else {
-            outside.push(sub.clone());
+            let mut sub = sub.clone();
+            // It moves behind the wrapped copies, where a stored exclude would start to count.
+            if i == 0 {
+                sub.op = Combine;
+            }
+            outside.push(sub);
         }
     }
     if inside.is_empty() {
