@@ -73,8 +73,8 @@ fn a_group_that_holds_only_masked_or_styled_empty_layers_goes_with_them() {
     let masked = new_layer(&mut s, "masked");
     edit_layer(&mut s, masked, with_mask);
     let grp = group(&mut s);
-    // `deleted` counts the group; the layer inside goes with it.
-    assert_eq!(delete_empty(&mut s), 1);
+    // `deleted` counts every layer that goes: the group and the layer inside it.
+    assert_eq!(delete_empty(&mut s), 2);
     assert!(!has(&s, masked) && !has(&s, grp));
 }
 
@@ -87,8 +87,8 @@ fn an_empty_group_with_a_mask_or_effects_is_deleted() {
         with_mask(l);
         with_effect(l);
     });
-    // `deleted` counts the group; the layer inside goes with it.
-    assert_eq!(delete_empty(&mut s), 1);
+    // `deleted` counts every layer that goes: the group and the layer inside it.
+    assert_eq!(delete_empty(&mut s), 2);
     assert!(!has(&s, inner) && !has(&s, grp));
 }
 

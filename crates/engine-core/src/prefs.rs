@@ -303,7 +303,7 @@ impl PathOptionsColor {
     }
 }
 choice!(TextEngine { Modern = "modern", EastAsian = "eastAsian", WorldReady = "worldReady" } default WorldReady);
-choice!(FontPreview { Off = "off", Small = "small", Medium = "medium", Large = "large", ExtraLarge = "extraLarge", Huge = "huge" } default Medium);
+choice!(FontPreview { Off = "off", Small = "small", Medium = "medium", Large = "large", ExtraLarge = "extraLarge", Huge = "huge" } default Large);
 choice!(RawDepth { Eight = "8", Sixteen = "16" } default Sixteen);
 choice!(RawResolutionUnit { PixelsPerInch = "in", PixelsPerCentimeter = "cm" } default PixelsPerInch);
 choice!(RawSharpen { None = "none", Screen = "screen", Glossy = "glossy", Matte = "matte" } default None);
@@ -1823,7 +1823,7 @@ impl Default for TypePrefs {
             show_font_names_in_english: false,
             use_esc_to_commit: true,
             text_engine: TextEngine::WorldReady,
-            font_preview: FontPreview::Medium,
+            font_preview: FontPreview::Large,
             fill_new_type_layers_with_placeholder: true,
             recent_fonts: 10,
             favorite_fonts: Vec::new(),
@@ -2628,6 +2628,10 @@ pub struct Preferences {
     /// The framework's workspace set (the saved workspaces, the one in use, the lock). JSON owned
     /// by the shell.
     pub workspace_set: Value,
+    /// The built-in workspaces the user deleted, by id: `true` until Restore Default Workspaces. One key per workspace
+    /// so saves of two running instances merge workspace by workspace.
+    #[serde(default)]
+    pub deleted_workspaces: BTreeMap<String, bool>,
     /// PhotoCraft's own state kept with each saved workspace, by workspace name. JSON owned by the
     /// shell.
     pub workspace_extras: BTreeMap<String, Value>,
@@ -2863,6 +2867,7 @@ impl Preferences {
             *self = Self {
                 workspaces: std::mem::take(&mut self.workspaces),
                 workspace_set: std::mem::take(&mut self.workspace_set),
+                deleted_workspaces: std::mem::take(&mut self.deleted_workspaces),
                 workspace_extras: std::mem::take(&mut self.workspace_extras),
                 ..Self::default()
             };

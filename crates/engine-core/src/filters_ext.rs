@@ -176,7 +176,7 @@ const PARAMS: &[(&str, Build)] = &[
     ("filter.stylize.extrude", extrude),
     ("filter.stylize.oilPaint", oil_paint),
     ("filter.stylize.tiles", tiles),
-    ("filter.stylize.traceContour", |p| FilterParams::TraceContour { level: f(p, "level", 128.0).clamp(0.0, 255.0), upper: s(p, "edge", "lower") == "upper" }),
+    ("filter.stylize.traceContour", |p| FilterParams::TraceContour { level: f(p, "level", 128.0).clamp(0.0, 255.0), upper: s(p, "edge", "upper") == "upper" }),
     ("filter.stylize.wind", |p| FilterParams::Wind {
         method: choice(p, "method", "wind", WIND_METHODS, WindMethod::Wind),
         from_right: s(p, "direction", "fromRight") != "fromLeft",
@@ -949,6 +949,39 @@ fn run_relight(s: &mut Session, p: &Value) -> Result<Value> {
     crate::filters::run_filter(s, "filter.render.relight", p)
 }
 
+/// Filter > Video > NTSC Colors' id.
+pub(crate) const NTSC_COLORS: &str = "filter.video.ntscColors";
+
+/// Filter > Other > HSB/HSL's id.
+pub(crate) const HSB_HSL: &str = "filter.other.hsbHsl";
+
+/// The target rules of the filters that need every colour channel (#30256, #30244). Both are refused on a single
+/// targeted colour channel; NTSC Colors also on a targeted alpha channel, HSB/HSL also on a targeted layer mask. Every
+/// other target (two colour channels, the Quick Mask, a smart filter's mask, and the channel or mask each filter
+/// doesn't refuse) keeps today's behaviour. Last Filter is judged as the filter it repeats, on the target that filter
+/// gets. `None` when the rule doesn't apply.
+pub(crate) fn colour_target_enabled(s: &Session, id: &str, p: &Value) -> Option<std::result::Result<(), String>> {
+    use crate::channel_cmds::Target;
+    let (filter, p) = match crate::filters::repeat_last_filter(s, id, p) {
+        Some((filter, repeated)) => {
+            let injected = crate::channel_cmds::inject_target(s, &filter, repeated);
+            (filter, injected)
+        }
+        None => (id.to_string(), p.clone()),
+    };
+    if !matches!(filter.as_str(), NTSC_COLORS | HSB_HSL) {
+        return None;
+    }
+    let needs = if filter == HSB_HSL { "needs all three colour channels" } else { "needs every colour channel" };
+    let refuse = || Some(Err(needs.to_string()));
+    match crate::channel_cmds::target_of(&p) {
+        Target::Alpha(_) if filter == NTSC_COLORS => refuse(),
+        Target::Mask if filter == HSB_HSL => refuse(),
+        Target::Pixels if crate::color_channels::target(s, &p).ok().flatten().is_some_and(|colors| colors.len() == 1) => refuse(),
+        _ => None,
+    }
+}
+
 macro_rules! cmd {
     ($id:literal, $label:literal, [$($m:literal),*], $params:literal) => {
         CommandSpec {
@@ -1004,7 +1037,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Filter", "Stylize"],
             r##"{"count":1..99=10,"maxOffset":1..99=10,"fill":"background|foreground|inverse|unaltered","seed":u32=0,"foreground":json,"background":json}"##
         ),
-        cmd!("filter.stylize.traceContour", "Trace Contour…", ["Filter", "Stylize"], r##"{"level":0..255=128,"edge":"lower|upper"}"##),
+        cmd!("filter.stylize.traceContour", "Trace Contour…", ["Filter", "Stylize"], r##"{"level":0..255=128,"edge":"lower|upper"="upper"}"##),
         cmd!("filter.stylize.wind", "Wind…", ["Filter", "Stylize"], r##"{"method":"wind|blast|stagger","direction":"fromRight|fromLeft","seed":u32=0}"##),
         // Distort
         cmd!(
@@ -1073,7 +1106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "filter.blur.smartBlur",
             "Smart Blur…",
             ["Filter", "Blur"],
-            r##"{"radius":0.1..100=3,"threshold":0.1..100=25,"quality":"high|medium|low","mode":"normal|edgeOnly|overlayEdge"}"##
+            r##"{"radius":0.1..100=3,"threshold":0.1..100=25,"quality":"low|medium|high"="low","mode":"normal|edgeOnly|overlayEdge"}"##
         ),
         cmd!(
             "filter.blur.lensBlur",

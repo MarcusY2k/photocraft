@@ -14,7 +14,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Light…",
             r##"{"exposure":-5..5=0,"contrast":-100..100=0,"highlights":-100..100=0,"shadows":-100..100=0,"whites":-100..100=0,"blacks":-100..100=0} (exposure in stops; all but exposure, blacks and a negative whites follow the image below the layer; 8 and 16-bit RGB: in 32-bit RGB, Grayscale, CMYK and Lab a Brightness/Contrast layer with this contrast is made; an adjustment layer only, no Image > Adjustments command)"##,
         ),
-        ("brightnessContrast", "Brightness/Contrast…", r##"{"brightness":-150..150=0,"contrast":-50..100=0,"legacy":bool=false}"##),
+        (
+            "brightnessContrast",
+            "Brightness/Contrast…",
+            r##"{"brightness":-150..150=0,"contrast":-50..100=0,"legacy":bool=false} (Use Legacy widens contrast to -100..100. Recorded Action steps below -50 require an engine that supports this extended range. Older engines reject those steps during playback. Direct edits to 8-bit RGB layer pixels in RGB documents pivot at the adjusted pixels' mean luma, with a threshold at 100 and a flat fill at -100. Other targets retain the fixed pivot.)"##,
+        ),
         (
             "grain",
             "Grain…",
@@ -119,11 +123,14 @@ pub fn specs() -> Vec<CommandSpec> {
             shortcut: None,
             params: with_new_layer_options(params),
             enabled: match kind {
-                "light" | "brightnessContrast" | "levels" | "curves" => |s| {
+                // These kinds are refused in Bitmap, Indexed Color and Multichannel (#28272). Duotone keeps today's
+                // behaviour (not measured).
+                "light" | "brightnessContrast" | "levels" | "curves" | "clarityDehaze" | "grain" => |s| {
                     has_doc(s)?;
                     match doc_mode(s) {
                         ColorMode::Bitmap => Err("not available in Bitmap mode".into()),
                         ColorMode::Indexed => Err("not available in Indexed Color mode".into()),
+                        ColorMode::Multichannel => Err("not available in Multichannel mode".into()),
                         _ => Ok(()),
                     }
                 },
@@ -179,12 +186,15 @@ pub fn specs() -> Vec<CommandSpec> {
                         _ => Ok(()),
                     }
                 },
-                // Channel Mixer is greyed and refused in Grayscale and Lab (#25590).
+                // Channel Mixer is greyed and refused in Grayscale and Lab (#25590), Indexed Color, Bitmap and Multichannel (#28272).
                 "channelMixer" => |s| {
                     has_doc(s)?;
                     match doc_mode(s) {
                         ColorMode::Grayscale => Err("not available in Grayscale mode".into()),
                         ColorMode::Lab => Err("not available in Lab mode".into()),
+                        ColorMode::Indexed => Err("not available in Indexed Color mode".into()),
+                        ColorMode::Bitmap => Err("not available in Bitmap mode".into()),
+                        ColorMode::Multichannel => Err("not available in Multichannel mode".into()),
                         _ => Ok(()),
                     }
                 },
@@ -214,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         _ => Ok(()),
                     }
                 },
-                // Exposure is greyed and refused in CMYK, Lab, Bitmap and Indexed Color (#25639).
+                // Exposure is greyed and refused in CMYK, Lab, Bitmap and Indexed Color (#25639), and Multichannel (#28272).
                 "exposure" => |s| {
                     has_doc(s)?;
                     match doc_mode(s) {
@@ -222,6 +232,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         ColorMode::Lab => Err("not available in Lab mode".into()),
                         ColorMode::Bitmap => Err("not available in Bitmap mode".into()),
                         ColorMode::Indexed => Err("not available in Indexed Color mode".into()),
+                        ColorMode::Multichannel => Err("not available in Multichannel mode".into()),
                         _ => Ok(()),
                     }
                 },
@@ -593,6 +604,10 @@ mod vibrance_layer_mode_greying_tests;
 #[cfg(test)]
 #[path = "../../invert_layer_mode_refusal_tests.rs"]
 mod invert_layer_mode_refusal_tests;
+
+#[cfg(test)]
+#[path = "../../adjustment_layers_no_layer_modes_tests.rs"]
+mod adjustment_layers_no_layer_modes_tests;
 
 #[cfg(test)]
 #[path = "../../adjustment_layers_gray32_tests.rs"]
