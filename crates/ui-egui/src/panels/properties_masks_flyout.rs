@@ -1,5 +1,5 @@
-//! Layer-mask commands at the top of the Properties panel's dock menu, and the entries of a Levels adjustment
-//! layer (#25709).
+//! The Properties panel's dock menu: the layer-mask commands at its top, the entries of a Levels adjustment layer
+//! (#25709), and when its closing rows are greyed.
 
 use std::sync::Arc;
 
@@ -125,6 +125,16 @@ fn run_levels(app: &mut PhotocraftApp, id: &str) {
     }
 }
 
+/// Whether the menu greys Close and Close Tab Group: while a transform box is open and has been changed, as the
+/// reference does (#25389). An unchanged box leaves them enabled. A drag on the box counts once it ends, so the answer
+/// does not change in the middle of one; a Warp drag counts from its first move, so there the answer, and the panel's
+/// version key with it, can change mid-drag (no menu can be open then). A bend held while a box mode is picked is a
+/// change too. A box that is still being applied in another document greys nothing here.
+pub(crate) fn close_held(app: &PhotocraftApp) -> bool {
+    let here = || crate::transform_tool::transform_document(app).is_none_or(|document| app.active_doc_id() == Ok(document));
+    app.ui.transform.as_ref().is_some_and(|transform| here() && (transform.change_applied() || crate::transform_tool::holds_bend(app)))
+}
+
 pub(crate) fn panel_rows(app: &PhotocraftApp) -> Vec<PanelRow> {
     if mask_layer(app).is_none() {
         return if levels_layer(app).is_some() { levels_rows() } else { Vec::new() };
@@ -176,10 +186,16 @@ fn labelled_commands() -> [(CommandRef, &'static str); 4] {
     ]
 }
 
+/// What the Levels rows' states read: the layer, whether it is at the defaults and whether Auto Options can run; `None`
+/// while the rows are not listed. The panel's menu states are kept under a key that must hold it.
+pub(crate) fn levels_key(app: &PhotocraftApp) -> Option<(u64, bool, bool)> {
+    levels_layer(app).map(|facts| (facts.layer.0, facts.at_defaults, facts.auto))
+}
+
 pub(crate) fn source_states(app: &PhotocraftApp, name: &'static str) -> Arc<SourceStates> {
     let targeted = mask_layer(app).is_some();
     let levels = levels_layer(app);
-    let facts = (targeted, levels.map(|facts| (facts.layer.0, facts.at_defaults, facts.auto)), crate::i18n::current().code());
+    let facts = (targeted, levels_key(app), crate::i18n::current().code());
     derived_states(app, name, &facts, || {
         let masks = labelled_commands().map(|(command, label)| (command, CommandState::new().enabled(targeted).title(label)));
         // The Levels rows have states only while they are listed.
