@@ -38,6 +38,8 @@
 //! - in Grayscale documents, kinds that make colour from gray (Vibrance, Color Balance, Black &
 //!   White, Photo Filter, Channel Mixer, Gradient Map, Selective Color, colorized Hue/Saturation):
 //!   the command folds each pixel back to gray, the composite would carry the colour through;
+//! - legacy Brightness/Contrast with a contrast in 8 and 16 bit: the command scales contrast around
+//!   another level than an adjustment layer does (see [`with_settings`]);
 //! - on the GPU canvas, documents the wgpu compositor doesn't cover (it would fall back to a
 //!   full CPU composite per change); on the CPU canvas, documents above the proxy size.
 
@@ -45,7 +47,7 @@ use std::sync::Arc;
 
 use craft::imaging::ui::live_preview::{LivePreview, PreviewKey, PreviewLane, PreviewSession, ProxyPlan, settings_hash};
 use craft::ui::canvas::PixelRect;
-use photocraft_color::ColorMode;
+use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{Adjustment, DocId, Document, Group, Layer, LayerContent, LayerId, LayerMask};
 use photocraft_geom::Rect;
 use serde_json::Value;
@@ -110,15 +112,23 @@ fn styled_ancestor(doc: &Document, target: LayerId) -> bool {
 fn keeps_gray(adj: &Adjustment) -> bool {
     match adj {
         Adjustment::BrightnessContrast { .. }
+        | Adjustment::Light { .. }
         | Adjustment::Levels { .. }
         | Adjustment::Curves { .. }
         | Adjustment::Exposure { .. }
         | Adjustment::Posterize { .. }
         | Adjustment::Threshold { .. }
-        | Adjustment::Invert => true,
+        | Adjustment::Invert
+        | Adjustment::ClarityDehaze { .. } => true,
         Adjustment::HueSaturation { colorize, .. } => !colorize,
         _ => false,
     }
+}
+
+/// Whether the command and an adjustment layer scale `adj`'s contrast around different levels in a
+/// document of `depth` (`photocraft_compose::adjust`: `LEGACY_PIVOT` and `LEGACY_LAYER_PIVOT`).
+fn pivots_apart(adj: &Adjustment, depth: SampleType) -> bool {
+    depth != SampleType::F32 && matches!(adj, Adjustment::BrightnessContrast { contrast, legacy: true, .. } if *contrast != 0.0)
 }
 
 /// `doc` with a placeholder temporary adjustment layer clipped to `target` (the selection as its
@@ -156,7 +166,11 @@ pub fn base_document(doc: &Document, target: LayerId) -> Result<Document, String
 /// A [`base_document`] with the dialog's settings in its preview layer (a shallow copy: pixel
 /// tiles are shared). Errors on invalid settings and on kinds the layer can't reproduce here.
 pub fn with_settings(base: &Document, kind: &str, params: &Value) -> Result<Document, String> {
-    set_adjustment(base, PREVIEW_LAYER, kind, params)
+    let out = set_adjustment(base, PREVIEW_LAYER, kind, params)?;
+    if out.layer(PREVIEW_LAYER).is_some_and(|l| matches!(&l.content, LayerContent::Adjustment(adj) if pivots_apart(adj, base.depth))) {
+        return Err("legacy contrast scales around another level on a layer".into());
+    }
+    Ok(out)
 }
 
 fn set_adjustment(base: &Document, layer: LayerId, kind: &str, params: &Value) -> Result<Document, String> {
@@ -201,6 +215,8 @@ pub struct AdjustPreview {
     live: LivePreview,
     /// The session's [`base_document`], or None when it previews on the CPU proxy.
     base: Option<Arc<Document>>,
+    /// The session survives Cancel for switch-back damage tracking. Its reason is shown only while open.
+    cpu_reason: Option<&'static str>,
     /// The last key `live` gave: the key of the settings shown, [`PreviewKey::NONE`] before the first.
     keyed: PreviewKey,
     /// Hash of the kind, settings and Preview checkbox (0: no dialog).
@@ -234,6 +250,11 @@ fn dialog(app: &PhotocraftApp) -> Option<(String, Value, bool)> {
     let hosted = crate::adjust_dialog::hosted(app, open.id)?;
     let params = hosted.value().params(hosted.edited());
     crate::actions::authorize_panel_preview(app, open.id, &open.command, &params).ok()?;
+    // Building the preview reads what the params name (a Color Lookup `file`): a dialog
+    // automation drove has no layer preview the policy would refuse to confirm.
+    if crate::automation_preview::refusal(app, open.id, &open.command, &params).is_some() {
+        return None;
+    }
     Some((open.kind.clone(), params, hosted.is_previewing() && !hosted.is_comparing()))
 }
 
@@ -246,8 +267,85 @@ pub(crate) fn targets_channel(app: &PhotocraftApp, idx: usize, kind: &str, param
     }
     let Some(st) = app.session.documents().get(idx) else { return false };
     st.channel_view.target != photocraft_engine::channel_cmds::ChannelTarget::Composite
-        || st.doc.quick_mask.is_some()
+        || st.channel_view.quick_mask_takes_composite(&st.doc)
         || !app.with_mask_target(&format!("image.adjustments.{kind}"), Value::Null).is_null()
+}
+
+/// Whether the command applies Brightness/Contrast `kind` with `params` about the mean luma of
+/// `target`'s pixels, as Use Legacy does on an 8-bit RGB layer of an RGB document. Without a
+/// Contrast no pivot shows, so the layer path draws it.
+pub(crate) fn pivots_at_mean_luma(doc: &Document, target: LayerId, kind: &str, params: &Value) -> bool {
+    let legacy = params.get("legacy").and_then(Value::as_bool) == Some(true);
+    let contrast = params.get("contrast").and_then(Value::as_f64).is_some_and(|c| c != 0.0);
+    let Some(LayerContent::Raster(s)) = doc.layer(target).map(|l| &l.content) else { return false };
+    let f = s.format();
+    kind == "brightnessContrast" && legacy && contrast && doc.mode == ColorMode::Rgb && f.mode == ColorMode::Rgb && f.sample == photocraft_color::SampleType::U8
+}
+
+/// Whether the command about to run for Brightness/Contrast `kind` with `params` on document `idx`
+/// pivots at the mean luma of `target`'s pixels: [`pivots_at_mean_luma`], and the engine, after the
+/// panel's and the session's target routing, leaves it on the layer's pixels (not a colour channel, a mask, an alpha
+/// channel or the Quick Mask). A vector-mask target or a stale alpha index route to the pixels.
+pub(crate) fn mean_pivot_command(app: &PhotocraftApp, idx: usize, target: LayerId, kind: &str, params: &Value) -> bool {
+    let Some(st) = app.session.documents().get(idx) else { return false };
+    if !pivots_at_mean_luma(&st.doc, target, kind, params) {
+        return false;
+    }
+    let id = format!("image.adjustments.{kind}");
+    let routed = photocraft_engine::channel_cmds::inject_target(&app.session, &id, app.with_mask_target(&id, params.clone()));
+    // `destructive_adjust` sends colour channels (one or several) to `color_channels::adjust`, with the
+    // fixed pivot, before it looks at a mask or gray channel.
+    matches!(photocraft_engine::color_channels::target(&app.session, &routed), Ok(None)) && photocraft_engine::channel_cmds::gray_target(&routed).is_none()
+}
+
+/// What the full-size mean-luma pivot of legacy Brightness/Contrast depends on (#14346): the
+/// open document instance (saved copies can share an id), its revision (every pixel, layer and
+/// selection edit moves it), the scratch read generation (a recovered tile read can change pixels
+/// without an edit), the layer, the Channels panel's target and the command parameters other than
+/// Brightness and Contrast.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MeanPivotKey {
+    doc: crate::view_cmds::DocInstance,
+    revision: u64,
+    scratch: u64,
+    layer: LayerId,
+    target: photocraft_engine::channel_cmds::ChannelTarget,
+    colors: Vec<usize>,
+    params: String,
+}
+
+/// The pivot legacy Brightness/Contrast with `params` scales contrast about on `layer` of document
+/// `idx` (the active one), measured on the full-size pixels as OK measures it
+/// (`adjust_cmds::legacy_contrast_pivot_at_full_size`), `None` for the fixed pivot. Measured once per
+/// [`MeanPivotKey`] and reused while only Brightness and Contrast change, so a preview on the
+/// document's proxy pivots where OK will without a full-size pass for every value.
+pub(crate) fn mean_pivot_at_full_size(app: &mut PhotocraftApp, idx: usize, layer: LayerId, params: &Value) -> Option<f32> {
+    if app.session.active_index() != Some(idx) {
+        return None;
+    }
+    let st = app.session.documents().get(idx)?;
+    let mut routed = app.with_mask_target("image.adjustments.brightnessContrast", params.clone());
+    if let Some(o) = routed.as_object_mut() {
+        o.remove("brightness");
+        o.remove("contrast");
+    }
+    let key = MeanPivotKey {
+        doc: crate::view_cmds::doc_instance(app, st.doc.id)?,
+        revision: st.revision,
+        scratch: crate::scratch_reads::generation(),
+        layer,
+        target: st.channel_view.target,
+        colors: st.channel_view.selected_colors.clone(),
+        params: routed.to_string(),
+    };
+    if let Some((cached, pivot)) = &app.mean_pivot
+        && *cached == key
+    {
+        return *pivot;
+    }
+    let pivot = photocraft_engine::adjust_cmds::legacy_contrast_pivot_at_full_size(&app.session, &routed);
+    app.mean_pivot = Some((key, pivot));
+    pivot
 }
 
 /// Whether the layer path can draw `doc` cheaply on this app's canvas.
@@ -273,11 +371,15 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
         return None;
     };
     let st = app.session.documents().get(idx)?;
-    let (doc_id, revision, target) = (st.doc.id, st.revision, st.active_layer?);
+    let target = photocraft_engine::commands::layer_param(&app.session, &params).ok()?;
+    let (doc_id, revision) = (st.doc.id, st.revision);
     // Commands that target a channel (Channels panel / Quick Mask) or a layer mask keep the proxy
     // preview.
-    let channel_target = targets_channel(app, idx, &kind, &params);
-    let session = PreviewSession::new(doc_id.0, revision, target.0).and(u64::from(channel_target));
+    // Legacy Brightness/Contrast on 8-bit RGB pivots at the mean luma of the pixels (#14346), which
+    // the layer's fixed pivot can't draw: it keeps the proxy too.
+    let mean_pivot = mean_pivot_command(app, idx, target, &kind, &params);
+    let channel_target = targets_channel(app, idx, &kind, &params) || mean_pivot;
+    let session = PreviewSession::new(doc_id.0, revision, target.0).and(u64::from(channel_target)).and(u64::from(mean_pivot));
     let h = settings_hash(&[kind.as_bytes(), params.to_string().as_bytes(), &[u8::from(preview)]]);
     if let Some(p) = &app.adjust_preview
         && p.doc == doc_id
@@ -293,10 +395,7 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
         // why (#7487), in the preview's own slot. A channel target's proxy is by design, not a
         // fallback.
         let gpu_refuses = app.gpu.as_ref().zip(base.as_ref()).is_some_and(|(g, b)| !g.supports(b));
-        match (!channel_target).then(|| unsupported(&doc, target)).flatten().or(gpu_refuses.then_some("the GPU can't draw the result")) {
-            Some(why) => crate::render_path::adjust_preview_cpu(app, doc_id.0, why),
-            None => crate::render_path::adjust_preview_ok(app),
-        }
+        let why = (!channel_target).then(|| unsupported(&doc, target)).flatten().or(gpu_refuses.then_some("the GPU can't draw the result"));
         let base = base.filter(|b| cheap(app, b)).map(Arc::new);
         let region = if base.is_some() { region(&doc, target) } else { Rect::EMPTY };
         let mut live = LivePreview::new(PreviewLane::Dialog);
@@ -306,6 +405,7 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
             revision,
             live,
             base,
+            cpu_reason: why.or(mean_pivot.then_some(tl!("Use Legacy pivots at the mean luma"))),
             keyed: PreviewKey::NONE,
             hash: 0,
             layer_path: false,
@@ -314,9 +414,25 @@ fn update(app: &mut PhotocraftApp, idx: usize) -> Option<&AdjustPreview> {
             proxy: None,
         });
     }
+    // A new session and a retained session on reopen both start with no dialog settings.
+    if let Some(p) = &app.adjust_preview
+        && p.hash == 0
+    {
+        match p.cpu_reason {
+            Some(why) => crate::render_path::adjust_preview_cpu(app, doc_id.0, why),
+            None => crate::render_path::adjust_preview_ok(app),
+        }
+    }
     let now = now_s(app);
+    let base = app.adjust_preview.as_ref()?.base.clone();
+    let built = base.as_ref().and_then(|b| with_settings(b, &kind, &params).ok());
+    // The target can preview through the layer, but not with every setting: the reason follows them.
+    match (&base, &built) {
+        (Some(_), None) => crate::render_path::adjust_preview_cpu(app, doc_id.0, "a layer can't reproduce these settings"),
+        (Some(_), Some(_)) => crate::render_path::adjust_preview_ok(app),
+        (None, _) => {}
+    }
     let p = app.adjust_preview.as_mut()?;
-    let built = p.base.as_ref().and_then(|b| with_settings(b, &kind, &params).ok());
     let key = p.live.key(h, now);
     p.keyed = key;
     p.layer_path = built.is_some();
@@ -504,7 +620,63 @@ pub struct LiveAdjust {
     live: LivePreview,
     /// The last key `live` gave.
     keyed: PreviewKey,
+    /// What the canvas draws for the drag ([`live_shown`]).
+    shown: Option<LiveShown>,
+    /// The newest value the panel proposed: its session, its settings hash and since when (s).
+    wanted: Option<(PreviewSession, u64, f64)>,
+    /// The last value drawn and timed ([`live_drawn`]): the frame it was drawn in, its session and settings hash, and
+    /// the canvas time that frame took (ms).
+    timed: Option<(u64, (PreviewSession, u64), f64)>,
+    /// Drawing the drag's last new value took longer than [`LIVE_SLOW_MS`].
+    slow: bool,
+    /// Whether the primary button was down when [`live_shown`] last looked.
+    held: bool,
+    /// The viewport that saw the press `held` stands for.
+    holder: Option<egui::ViewportId>,
+    /// Counts the primary presses [`live_shown`] saw, so a gesture is told from the next.
+    gesture: u64,
+    /// One-time work (ms) the canvas did for this frame's picture before drawing it ([`live_setup`]), which is no part
+    /// of what a step costs.
+    setup_ms: f64,
 }
+
+impl LiveAdjust {
+    fn new(doc: DocId, revision: u64) -> Self {
+        Self {
+            doc,
+            revision,
+            live: LivePreview::new(PreviewLane::Properties),
+            keyed: PreviewKey::NONE,
+            shown: None,
+            wanted: None,
+            timed: None,
+            slow: false,
+            held: false,
+            holder: None,
+            gesture: 0,
+            setup_ms: 0.0,
+        }
+    }
+}
+
+/// The value a slow drag's canvas keeps while the pointer moves ([`live_shown`]).
+struct LiveShown {
+    /// The document it was drawn on.
+    doc: DocId,
+    session: PreviewSession,
+    /// The primary press (`LiveAdjust::gesture`) of the drag that drew it; `None` when the button was up.
+    press: Option<u64>,
+    /// Its settings hash and parameters; `None` is the committed document.
+    settings: Option<(u64, Value)>,
+}
+
+/// A Properties-panel drag step whose canvas took longer than this to draw (ms) makes the drag's next steps wait for the
+/// pointer to rest (#6978). About three frames at 60 Hz: a machine that keeps up draws every step.
+const LIVE_SLOW_MS: f64 = 50.0;
+
+/// How long (s) the pointer rests during a slow drag before the canvas draws the newest value: longer than the gaps
+/// between the moves of one gesture, short enough to read as the image following a pause.
+pub const LIVE_SETTLE_S: f64 = 0.25;
 
 /// The area an adjustment layer can change: the whole document.
 ///
@@ -528,19 +700,121 @@ fn live_region(doc: &Document, layer: LayerId) -> Rect {
 pub fn live_key(app: &mut PhotocraftApp, doc: &Document, revision: u64, layer: LayerId, params: &Value) -> u64 {
     let session = PreviewSession::new(doc.id.0, revision, layer.0);
     let now = now_s(app);
-    let p = app.live_adjust_preview.get_or_insert_with(|| LiveAdjust {
-        doc: doc.id,
-        revision,
-        live: LivePreview::new(PreviewLane::Properties),
-        keyed: PreviewKey::NONE,
-    });
-    (p.doc, p.revision) = (doc.id, revision);
+    let p = live_state(app, doc.id, revision);
     // The region is measured once per session.
     if p.live.session() != Some(session) {
         p.live.begin(session, pixel_rect(&live_region(doc, layer)));
     }
     p.keyed = p.live.key(settings_hash(&[params.to_string().as_bytes()]), now);
     p.keyed.raw()
+}
+
+/// The Properties-panel drag state, for `doc` at `revision`.
+fn live_state(app: &mut PhotocraftApp, doc: DocId, revision: u64) -> &mut LiveAdjust {
+    let p = app.live_adjust_preview.get_or_insert_with(|| LiveAdjust::new(doc, revision));
+    (p.doc, p.revision) = (doc, revision);
+    p
+}
+
+/// What the canvas shows of the Properties panel's live adjustment (`app.live_adjust`) on `doc` at `revision`: the
+/// layer and the parameters to draw, or `None` for the committed document.
+///
+/// A drag whose steps take longer than [`LIVE_SLOW_MS`] to draw (a large image on the CPU compositor of a slow
+/// machine) blocked the window on every pointer move: the curve or slider fell far behind the pointer, and a curve
+/// point seemed stuck to it after the release (#6978). While such a drag holds the button, the canvas keeps what it
+/// drew for this drag (the committed document at its start) and draws the newest value once the pointer has rested
+/// for [`LIVE_SETTLE_S`], or as soon as the button is up. A drag that draws in time shows every step. Each drag
+/// is timed afresh: its first value draws at once, and what the last drag learned ends with it.
+///
+/// Only the active document, which the panel edits, takes part: the other documents of a tiled or floating layout
+/// show the newest value as before, and drawing them leaves the drag's state alone.
+pub fn live_shown(app: &mut PhotocraftApp, doc: &Document, revision: u64) -> Option<(LayerId, Value)> {
+    let Some((layer, params)) = app.live_adjust.clone() else {
+        live_ended(app);
+        return None;
+    };
+    let edited =
+        app.session.active().is_some_and(|st| st.doc.id == doc.id) && matches!(doc.layer(layer).map(|l| &l.content), Some(LayerContent::Adjustment(_)));
+    if !edited {
+        return Some((layer, params));
+    }
+    let ctx = app.ctx().clone();
+    let viewport = ctx.viewport_id();
+    let (now, down) = ctx.input(|i| (i.time, i.pointer.primary_down()));
+    let session = PreviewSession::new(doc.id.0, revision, layer.0);
+    let hash = settings_hash(&[params.to_string().as_bytes()]);
+    let p = live_state(app, doc.id, revision);
+    // The primary button only: another button going down or up is not another gesture. Only the viewport that saw the
+    // press ends the hold: a pass in another viewport (a Navigator or Histogram in its own window, which reports the
+    // button as up) neither ends nor restarts it, and just reads what the drag shows.
+    let primary = down || (p.held && p.holder.is_some_and(|h| h != viewport));
+    if down && !p.held {
+        p.gesture += 1;
+        p.holder = Some(viewport);
+        // Each drag is timed afresh, also when the panel stays open between drags (the Color Picker): a slow earlier
+        // drag does not hold this one's first value back.
+        p.slow = false;
+    }
+    if !primary {
+        p.holder = None;
+    }
+    p.held = primary;
+    let press = primary.then_some(p.gesture);
+    if p.wanted.is_none_or(|(s, h, _)| s != session || h != hash) {
+        p.wanted = Some((session, hash, now));
+    }
+    let wait = p.wanted.map_or(0.0, |(_, _, since)| since + LIVE_SETTLE_S - now);
+    if p.slow && press.is_some() && wait > 0.0 {
+        // A frame when the pointer will have rested, though no input comes. Asked through the frame runtime, which runs
+        // the memoized canvas again at that time: egui's own request would only run the passes that are not replayed.
+        craft::ui::runtime::frame::request_repaint_after(&ctx, wait.min(LIVE_SETTLE_S));
+        // What this drag drew so far; a new press (a new gesture) starts from the committed document.
+        let kept = p.shown.take().filter(|s| s.session == session && s.press == press).unwrap_or(LiveShown { doc: doc.id, session, press, settings: None });
+        let out = kept.settings.as_ref().map(|(_, v)| (layer, v.clone()));
+        p.shown = Some(kept);
+        return out;
+    }
+    p.shown = Some(LiveShown { doc: doc.id, session, press, settings: Some((hash, params.clone())) });
+    Some((layer, params))
+}
+
+/// The drag ended (the panel's commit or Cancel): what was learned of it, and the value it waited on, is of no use to
+/// the next one.
+fn live_ended(app: &mut PhotocraftApp) {
+    if let Some(p) = app.live_adjust_preview.as_mut() {
+        (p.shown, p.wanted, p.timed, p.slow, p.held, p.holder, p.setup_ms) = (None, None, None, false, false, None, 0.0);
+    }
+}
+
+/// Records that the canvas needed `ms` to set up the picture it draws in this frame, once for the document (the proxy
+/// of a large one): [`live_drawn`] leaves it out of what a step costs.
+pub fn live_setup(app: &mut PhotocraftApp, ms: f64) {
+    if let Some(p) = app.live_adjust_preview.as_mut() {
+        p.setup_ms += ms;
+    }
+}
+
+/// Records that the canvas of `doc` took `ms` to bring its picture up to date in this frame, when it prepared one
+/// (`canvas::document_display`). The frames that draw a new value of a Properties-panel drag tell whether the drag
+/// keeps up ([`live_shown`]).
+pub fn live_drawn(app: &mut PhotocraftApp, doc: DocId, ms: f64) {
+    if app.live_adjust.is_none() {
+        live_ended(app);
+        return;
+    }
+    let frame = app.ctx().cumulative_frame_nr();
+    let Some(p) = app.live_adjust_preview.as_mut() else { return };
+    let ms = (ms - std::mem::take(&mut p.setup_ms)).max(0.0);
+    let Some(drawn) = p.shown.as_ref().filter(|s| s.doc == doc).and_then(|s| s.settings.as_ref().map(|(hash, _)| (s.session, *hash))) else { return };
+    let total = match p.timed {
+        // Another canvas of the document, or another pass, in the frame that drew it.
+        Some((at, timed, so_far)) if timed == drawn && at == frame => so_far + ms,
+        // Timed in an earlier frame: what follows only catches up as the view moves.
+        Some((_, timed, _)) if timed == drawn => return,
+        _ => ms,
+    };
+    p.timed = Some((frame, drawn, total));
+    p.slow = total > LIVE_SLOW_MS;
 }
 
 /// The canvas area to recomposite when document `doc` (at `revision`) switches between two of

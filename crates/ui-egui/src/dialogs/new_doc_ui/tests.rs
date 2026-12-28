@@ -208,7 +208,7 @@ fn create_makes_a_bitmap_document() {
 #[test]
 fn create_gives_the_new_document_the_picked_pixel_aspect() {
     let mut app = app();
-    app.ui.shell.custom_pars.push(crate::workspace_ui::CustomPar { name: "Cinema".into(), ratio: 1.25 });
+    app.ui.shell.custom_pars.push(crate::workspace_ui::CustomPar { name: "Cinema".into(), ratio: 1.25, id: None });
     assert_eq!(custom_pixel_aspects(&app), [("custom:1.25:Cinema".to_owned(), "Cinema".to_owned())], "saved ratios follow the presets");
     let mut h = harness(app);
     create_with(&mut h, |o| o.pixel_aspect = "d1DvNtsc".into());
@@ -222,6 +222,30 @@ fn create_gives_the_new_document_the_picked_pixel_aspect() {
     h.state_mut().ui.shell.custom_pars.clear();
     create_with(&mut h, |o| o.pixel_aspect = "custom:1.25:Cinema".into());
     assert_eq!(h.state().ui.view.pixel_aspect, SQUARE_PIXELS);
+}
+
+/// #14040, #26008: on the installed dialog, the Art & Illustration cards keep their pixels and their own resolution, while
+/// a Photo card keeps its inches at the Print Resolution preference.
+#[test]
+fn only_a_photo_card_takes_the_print_resolution() {
+    let mut app = app();
+    app.session.edit_prefs(|prefs| prefs.units_and_rulers.print_resolution = 200.0);
+    let mut h = harness(app);
+    let cards = [
+        ("Art & Illustration", "1000 pixel grid", (1000, 1000), 300.0),
+        ("Art & Illustration", "Postcard", (1200, 1800), 300.0),
+        ("Photo", "Portrait, 4 x 6", (800, 1200), 200.0),
+    ];
+    for (tab, card, size, ppi) in cards {
+        let id = open(&mut h);
+        h.get_by_label(tab).click();
+        h.run_steps(3);
+        h.get_by_label_contains(card).click();
+        h.run_steps(3);
+        assert!(press_create(&mut h, id), "{card}: Create is enabled");
+        let doc = &h.state().session.active().expect("a document was created").doc;
+        assert_eq!(((doc.size.width, doc.size.height), doc.resolution_dpi), (size, ppi), "{card}");
+    }
 }
 
 /// #14032: Don't Color Manage, picked under Color Profile, stays picked across a colour mode change, and Create makes

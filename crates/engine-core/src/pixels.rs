@@ -1,5 +1,7 @@
 //! Destructive pixel operations on layers (Image → Adjustments, flips, fills).
 
+use std::sync::Arc;
+
 use photocraft_compose::{Buffer, adjust};
 use photocraft_doc::{Adjustment, Document, Layer, LayerContent};
 use photocraft_geom::{Rect, TILE_SIZE};
@@ -8,7 +10,10 @@ use photocraft_raster::{Surface, to_rgba};
 /// Composite `layers` inside their visible composite bounds (effects included) and write the result directly into a
 /// tiled surface. Large merges used to hold both a full-canvas RGBA buffer and a second converted
 /// float buffer at once; banded rendering keeps only one compositor band plus the destination.
-pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat, background: Option<[f32; 3]>) -> Surface {
+/// Refused when the composite would be past the budget for one new layer
+/// ([`crate::allocation::MAX_LAYER_BYTES`]), or its bands past the compositor's per-render
+/// limit: a composite that large can't be held, or would render as nothing.
+pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat, background: Option<[f32; 3]>) -> crate::Result<Surface> {
     let canvas = solo.bounds();
     let area = solo
         .layers
@@ -22,40 +27,81 @@ pub fn composite_layers(solo: &Document, format: photocraft_color::PixelFormat, 
         .unwrap_or(Rect::EMPTY)
         .intersect(&canvas);
     if area.is_empty() {
-        return Surface::new(format);
+        return Ok(Surface::new(format));
     }
+    check_render_area(area, format)?;
     // Also keeps a plain CMYK stack in its ink values (#3778).
-    photocraft_compose::composite_to_surface(solo, area, format, background)
+    Ok(photocraft_compose::composite_to_surface(solo, area, format, background))
+}
+
+/// The refusal of a merge whose composite (`area` in `format`) would be past the budget for one
+/// new layer, or whose bands would be past the compositor's per-render
+/// limit: it renders in bands the area's full width, and such a band renders as nothing (only
+/// an area millions of pixels wide, layers far apart, comes near that).
+fn check_render_area(area: Rect, format: photocraft_color::PixelFormat) -> crate::Result<()> {
+    let rows = area.height().min(u32::try_from(photocraft_compose::band_rows_for(area.width(), 0)).unwrap_or(u32::MAX));
+    if u64::from(area.width()) * u64::from(rows) > photocraft_compose::MAX_RENDER_PIXELS {
+        return Err(crate::EngineError::Other(format!(
+            "Merging the layers would render a {} x {} px area in bands past the limit of {} pixels; the document was not changed",
+            area.width(),
+            area.height(),
+            photocraft_compose::MAX_RENDER_PIXELS
+        )));
+    }
+    crate::allocation::check_layer(area, format.bytes_per_pixel() as u64, "Merging the layers")?;
+    crate::allocation::check_layer_tiles(area, &format, "Merging the layers")
 }
 
 /// [`composite_layers`] without cropping to the canvas: pixels of the layers that lie outside it are kept
 /// (merging layers must not lose them, #5067).
-pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::PixelFormat) -> Surface {
+pub fn composite_layers_uncropped(solo: &Document, format: photocraft_color::PixelFormat) -> crate::Result<Surface> {
+    let area = layer_composite_bounds_uncropped(solo);
+    if area.is_empty() {
+        return Ok(Surface::new(format));
+    }
+    check_render_area(area, format)?;
+    Ok(photocraft_compose::composite_to_surface(solo, area, format, None))
+}
+
+pub(crate) fn layer_composite_bounds_uncropped(solo: &Document) -> Rect {
     let canvas = solo.bounds();
-    // The canvas grown to every visible layer's content and effects, so no layer is clipped by `composite_bounds`.
-    let reach = solo
-        .layers
+    solo.layers
         .iter()
         .filter(|layer| layer.visible)
-        .map(|layer| {
-            let margin = if photocraft_compose::effects::has_effects(layer) { photocraft_compose::effects::margin(layer) } else { 0 };
-            let bounds = photocraft_compose::layer_bounds(layer, canvas);
-            if bounds.is_empty() { bounds } else { bounds.inflate(margin) }
-        })
-        .filter(|bounds| !bounds.is_empty())
-        .fold(canvas, |a, b| a.union(&b));
-    let area = solo
-        .layers
-        .iter()
-        .filter(|layer| layer.visible)
-        .map(|layer| photocraft_compose::composite_bounds(layer, reach).unwrap_or(canvas))
+        .map(|layer| photocraft_compose::composite_bounds_uncropped(layer, canvas, &solo.global_light).unwrap_or(canvas))
         .filter(|bounds| !bounds.is_empty())
         .reduce(|a, b| a.union(&b))
-        .unwrap_or(Rect::EMPTY);
-    if area.is_empty() {
-        return Surface::new(format);
-    }
-    photocraft_compose::composite_to_surface(solo, area, format, None)
+        .unwrap_or(Rect::EMPTY)
+}
+
+#[cfg(test)]
+#[test]
+fn uncropped_merge_bounds_follow_document_light_through_nested_group_styles() -> Result<(), &'static str> {
+    use photocraft_color::{ColorMode, SampleType};
+    use photocraft_doc::Effect;
+    use photocraft_geom::Size;
+
+    let mut doc = Document::new("distant shadow bounds", Size::new(140, 140), ColorMode::Rgb, SampleType::U8);
+    doc.global_light.angle = 180.0;
+    let mut raster = Layer::raster("source", doc.pixel_format());
+    raster.surface_mut().ok_or("the source must be raster")?.fill_rect(Rect::new(20, 20, 120, 120), &[1.0, 0.0, 0.0, 1.0]);
+
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else {
+        return Err("the default effect must be a drop shadow");
+    };
+    shadow.distance = 30_000.0;
+    shadow.size = 0.0;
+    shadow.angle = 90.0;
+    shadow.use_global_light = true;
+    raster.effects.items.push(Effect::DropShadow(shadow.clone()));
+    doc.layers.push(raster.clone());
+    assert_eq!(layer_composite_bounds_uncropped(&doc), Rect::new(18, 18, 30_122, 122));
+
+    let mut inner = Layer::group("styled", vec![raster]);
+    inner.effects.items.push(Effect::DropShadow(shadow));
+    doc.layers[0] = Layer::group("outer", vec![inner]);
+    assert_eq!(layer_composite_bounds_uncropped(&doc), Rect::new(16, 16, 60_124, 124));
+    Ok(())
 }
 
 /// Most bytes of tiles an adjustment may materialize beyond the ones a surface stores: two distant
@@ -94,12 +140,121 @@ pub(crate) fn check_adjustment_tile_budget(area: Rect, stored: usize, format: &p
 /// Works tile by tile in parallel, so a large layer needs one tile's buffers per thread rather
 /// than four full-layer copies, and the result is the same as one pass over the whole region.
 pub fn adjust_surface(s: &mut Surface, adj: &Adjustment, selection: Option<&Surface>, mode: photocraft_color::ColorMode) -> Result<(), String> {
+    adjust_surface_with_profile(s, adj, selection, mode, None)
+}
+
+pub(crate) fn adjust_surface_with_profile(
+    s: &mut Surface,
+    adj: &Adjustment,
+    selection: Option<&Surface>,
+    mode: photocraft_color::ColorMode,
+    icc: Option<&Arc<Vec<u8>>>,
+) -> Result<(), String> {
+    adjust_surface_pivoted(s, adj, selection, mode, icc, None)
+}
+
+/// Whether `adj` on `s` in a `mode` document is legacy Brightness/Contrast on an 8-bit RGB layer of
+/// an RGB document, the one case [`legacy_contrast_pivot`] measures a pivot for.
+pub(crate) fn pivots_at_mean_luma(s: &Surface, adj: &Adjustment, mode: photocraft_color::ColorMode) -> bool {
+    use photocraft_color::{ColorMode, SampleType};
+    let fmt = s.format();
+    matches!(adj, Adjustment::BrightnessContrast { legacy: true, .. }) && mode == ColorMode::Rgb && fmt.mode == ColorMode::Rgb && fmt.sample == SampleType::U8
+}
+
+/// The pivot (0..1) the destructive legacy Brightness/Contrast scales contrast about on `s`
+/// (#14346): the mean luma 0.30 R + 0.59 G + 0.11 B, in whole 8-bit levels, of the pixels the
+/// adjustment changes, each weighted by its alpha times its selection coverage. `None` unless `adj` is
+/// legacy Brightness/Contrast on an 8-bit RGB layer of an RGB document (other modes and depths
+/// keep the fixed pivot) or when no pixel counts.
+pub fn legacy_contrast_pivot(s: &Surface, adj: &Adjustment, selection: Option<&Surface>, mode: photocraft_color::ColorMode) -> Option<f32> {
+    if !pivots_at_mean_luma(s, adj, mode) {
+        return None;
+    }
+    mean_luma_pivot(s, selection, &|| false)
+}
+
+/// Call only for eligible surfaces. A cancelled reduction has no pivot, so the caller must
+/// check the sticky cancellation flag before applying the adjustment.
+pub(crate) fn mean_luma_pivot(s: &Surface, selection: Option<&Surface>, cancelled: &(impl Fn() -> bool + Sync)) -> Option<f32> {
+    let fmt = s.format();
+    use rayon::prelude::*;
+    let r = s.content_bounds();
+    if r.is_empty() {
+        return None;
+    }
+    // The tiles `adjust_surface_pivoted` adjusts: every tile of the span, or past the budget the
+    // stored ones only (a refused opaque default has no pivot to give).
+    let stored: Vec<_> = s.tiles().map(|(c, _)| *c).filter(|c| !c.rect().intersect(&r).is_empty()).collect();
+    let rects: Vec<Rect> = if unstored_bytes(r, stored.len() as u64, &fmt) > MAX_UNSTORED_BYTES {
+        if !(fmt.alpha && s.default_pixel().last().is_some_and(|a| *a <= 0.0)) {
+            return None;
+        }
+        stored.iter().map(|c| c.rect().intersect(&r)).collect()
+    } else {
+        tile_rects(r).filter(|t| !t.is_empty()).collect()
+    };
+    let n = fmt.channels();
+    // Each pixel counts by its alpha (0..=255 steps) times its selection coverage (0..=65535
+    // steps: document selections are 8-bit, whose coverage this scale holds exactly, and a finer
+    // selection surface loses nothing). Everything is summed as exact integers, so the parallel
+    // reduce gives the same pivot on every run, whatever order the tiles finish in.
+    //
+    // Bounds: a pixel adds at most weight * luma = (65535 * 255) * (255 * 100) < 2^39, and a tile
+    // holds at most TILE_SIZE^2 = 2^16 pixels (TILE_SIZE is 256), so a tile's u64 sums stay
+    // below 2^55. Only the cross-tile reduce widens to u128 and checks.
+    const _: () = assert!(TILE_SIZE <= 256);
+    let (sum, count) = rects
+        .into_par_iter()
+        .map(|tr| {
+            if cancelled() {
+                return None;
+            }
+            let w = tr.width() as usize;
+            let raw = s.read_region(tr);
+            let mut coverage = vec![1.0f32; w];
+            let (mut sum, mut count) = (0u64, 0u64);
+            for (j, row) in raw.chunks_exact(w.max(1) * n).enumerate() {
+                if let Some(sel) = selection {
+                    sel.sample_row_strided(tr.y0.saturating_add(j as i32), tr.x0, 1, 0, &mut coverage);
+                }
+                for (px, &k) in row.chunks_exact(n).zip(&coverage) {
+                    let c = to_rgba(&fmt, px);
+                    let step = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max).round() as u64;
+                    let weight = step(k, 65535.0) * step(c[3], 255.0);
+                    if weight > 0 {
+                        sum += weight * (30 * step(c[0], 255.0) + 59 * step(c[1], 255.0) + 11 * step(c[2], 255.0));
+                        count += weight;
+                    }
+                }
+            }
+            photocraft_raster::scratch::give(raw);
+            Some((u128::from(sum), u128::from(count)))
+        })
+        .try_reduce(|| (0u128, 0u128), |a, b| Some((a.0.checked_add(b.0)?, a.1.checked_add(b.1)?)))?;
+    // The mean in whole levels, a half rounding up: one integer division, no float sum.
+    // Checked throughout: an overflow (not reachable by any real image) gives no pivot.
+    let d = count.checked_mul(100).filter(|d| *d > 0)?;
+    let level = sum.checked_mul(2)?.checked_add(d)? / d.checked_mul(2)?;
+    Some(level.min(255) as f32 / 255.0)
+}
+
+/// [`adjust_surface`] with legacy Brightness/Contrast's contrast about `pivot` (see
+/// [`legacy_contrast_pivot`]) instead of the fixed one when it is `Some`.
+pub(crate) fn adjust_surface_pivoted(
+    s: &mut Surface,
+    adj: &Adjustment,
+    selection: Option<&Surface>,
+    mode: photocraft_color::ColorMode,
+    icc: Option<&Arc<Vec<u8>>>,
+    pivot: Option<f32>,
+) -> Result<(), String> {
     use rayon::prelude::*;
     let r = s.content_bounds();
     if r.is_empty() {
         return Ok(());
     }
     let fmt = s.format();
+    let transfer = adjust::Transfer::for_profile(mode, fmt.sample, icc);
     // Two distant tiles make the content bounds a grid of millions of tiles that hold nothing.
     // Past a budget a transparent default needs only the stored tiles adjusted (the gaps stay
     // transparent); an opaque default would change under the adjustment everywhere in that grid,
@@ -110,21 +265,43 @@ pub fn adjust_surface(s: &mut Surface, adj: &Adjustment, selection: Option<&Surf
     if over && !transparent {
         return Err(TOO_SPARSE.into());
     }
-    let taken = if over { stored.into_iter().flat_map(|c| s.take_tiles(c.rect())).collect() } else { s.take_tiles(r) };
+    let mut taken = if over { stored.into_iter().flat_map(|c| s.take_tiles(c.rect())).collect() } else { s.take_tiles(r) };
+    // Curves depend only on the stored pixel. With no selection, a complete tile shared by
+    // several coordinates can be adjusted once and shared again, as it was before the edit.
+    let mut copies = Vec::new();
+    if selection.is_none() && matches!(adj, Adjustment::Curves { .. }) {
+        let mut first = std::collections::HashMap::new();
+        taken.retain(|(coord, tile)| {
+            if !r.contains_rect(&coord.rect()) {
+                return true;
+            }
+            let source = *first.entry(std::sync::Arc::as_ptr(tile)).or_insert(*coord);
+            if source == *coord {
+                return true;
+            }
+            copies.push((*coord, source));
+            false
+        });
+    }
     let done: Vec<_> = taken
         .into_par_iter()
         .flat_map_iter(|(tc, tile)| {
-            // A one-tile surface, so `adjusted` reads and writes this tile only.
+            // A one-tile surface, so the adjustment reads and writes this tile only.
             let mut one = Surface::new(fmt);
             one.put_tiles([(tc, tile)]);
             let tr = tc.rect().intersect(&r);
-            let out = adjusted(&one, tr, adj, selection, mode);
+            let out = adjusted_with_pivot(&one, tr, adj, selection, mode, transfer, pivot);
             one.write_region(tr, &out);
             photocraft_raster::scratch::give(out);
             one.take_tiles(tc.rect())
         })
         .collect();
     s.put_tiles(done);
+    for (coord, source) in copies {
+        if let Some(tile) = s.tile(source).cloned() {
+            s.put_tiles([(coord, tile)]);
+        }
+    }
     Ok(())
 }
 
@@ -214,6 +391,7 @@ pub(crate) fn adjust_mask_with_transfer(
 }
 
 /// `s`'s pixels over `r` (untouched ones included) with `adj` applied through the selection, encoded.
+#[cfg(test)]
 fn adjusted(s: &Surface, r: Rect, adj: &Adjustment, selection: Option<&Surface>, mode: photocraft_color::ColorMode) -> Vec<f32> {
     adjusted_with_transfer(s, r, adj, selection, mode, adjust::Transfer::for_document(mode, s.format().sample))
 }
@@ -225,6 +403,18 @@ fn adjusted_with_transfer(
     selection: Option<&Surface>,
     mode: photocraft_color::ColorMode,
     transfer: adjust::Transfer,
+) -> Vec<f32> {
+    adjusted_with_pivot(s, r, adj, selection, mode, transfer, None)
+}
+
+fn adjusted_with_pivot(
+    s: &Surface,
+    r: Rect,
+    adj: &Adjustment,
+    selection: Option<&Surface>,
+    mode: photocraft_color::ColorMode,
+    transfer: adjust::Transfer,
+    pivot: Option<f32>,
 ) -> Vec<f32> {
     let fmt = s.format();
     let own_channels = adjust::stored_channel_adjustment(adj) || (mode == photocraft_color::ColorMode::Cmyk && adjust::cmyk_mixer(adj));
@@ -248,20 +438,29 @@ fn adjusted_with_transfer(
     photocraft_raster::scratch::give(raw);
     let mut buf = Buffer { rect: r, px };
     let orig = buf.clone();
+    if let (Some(pivot), Adjustment::BrightnessContrast { brightness, contrast, legacy: true }) = (pivot, adj) {
+        adjust::apply_legacy_brightness_contrast_pivoted(&mut buf, *brightness, *contrast, pivot);
+        return mix_through_selection(&fmt, r, &orig.px, &buf.px, selection);
+    }
     // 32-bit documents get the float behaviour of an adjustment layer there (Levels doesn't clip);
     // integer depths keep the unrounded, clipped curves, except that 16-bit Posterize and
-    // Threshold use the 16-bit rules an adjustment layer measures against Photoshop, so the
-    // command matches its live preview (an adjustment layer) and Photoshop.
+    // Threshold use the 16-bit rules an adjustment layer measures against Photoshop, and 8-bit
+    // Hue/Saturation the measured 8-bit colour range edges (#14744), so the command matches its
+    // live preview (an adjustment layer) and Photoshop.
     let depth = match (fmt.sample, adj) {
         (photocraft_color::SampleType::F32, _) => Some(fmt.sample),
         (photocraft_color::SampleType::U16, Adjustment::Posterize { .. } | Adjustment::Threshold { .. }) => Some(fmt.sample),
+        (photocraft_color::SampleType::U8, Adjustment::HueSaturation { .. }) => Some(fmt.sample),
+        // 8-bit Gradient Map dither scales with the gradient's slope only at a known 8-bit depth,
+        // as the adjustment layer that previews it does (#14700).
+        (photocraft_color::SampleType::U8, Adjustment::GradientMap { .. }) => Some(fmt.sample),
         _ => None,
     };
     adjust::apply_in(adj, &mut buf, transfer, depth, mode);
     mix_through_selection(&fmt, r, &orig.px, &buf.px, selection)
 }
 
-/// [`adjusted`] for an adjustment Photoshop applies to a Lab or CMYK layer's own channels: `op`
+/// An adjustment Photoshop applies to a Lab or CMYK layer's own channels: `op`
 /// changes one pixel's colour channels, exact on the stored values with no trip through RGB, and
 /// the selection mixes those values (alpha untouched).
 fn adjusted_channels(s: &Surface, r: Rect, selection: Option<&Surface>, op: impl Fn(&mut [f32])) -> Vec<f32> {
@@ -554,8 +753,9 @@ pub fn remap_surface(s: &Surface, map: impl Fn(i32, i32) -> (i32, i32)) -> Surfa
     out
 }
 
-/// Merge `upper` onto `lower` producing a raster layer (Layer → Merge Down).
-pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> Layer {
+/// Merge `upper` onto `lower` producing a raster layer (Layer → Merge Down), or the refusal of
+/// [`composite_layers`] for an area too large to render.
+pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> crate::Result<Layer> {
     let format = doc.pixel_format();
     // Photoshop keeps the lower layer's layer style live on the merged layer, where it
     // re-applies to the merged pixels: bake the pair without it so it is not applied twice.
@@ -565,8 +765,9 @@ pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> Layer {
     // and read (and a CMYK one separated again) through that profile.
     let mut tmp = doc.clone();
     tmp.layers = vec![bare_lower, upper.clone()].into();
+    tmp.mark_from_artboard(doc, [lower.id, upper.id]);
     // A Background stays canvas-sized; any other layer keeps the pixels outside the canvas (#5067).
-    let s = if doc.is_background(lower.id) { composite_layers(&tmp, format, None) } else { composite_layers_uncropped(&tmp, format) };
+    let s = if doc.is_background(lower.id) { composite_layers(&tmp, format, None)? } else { composite_layers_uncropped(&tmp, format)? };
     let mut merged = Layer::new(lower.name.clone(), LayerContent::Raster(s));
     merged.id = lower.id;
     merged.blend = lower.blend;
@@ -586,5 +787,5 @@ pub fn merge_down(doc: &Document, lower: &Layer, upper: &Layer) -> Layer {
     // The fill opacity and the masks are in the pixels now; the layer style is kept, live, and
     // recomposes over the union of both layers' content.
     merged.effects = style;
-    merged
+    Ok(merged)
 }
