@@ -81,7 +81,7 @@ fn flame_paths(s: &Session, p: &Value) -> Option<Vec<Vec<(f32, f32)>>> {
     let doc = &d.doc;
     let path = match p.get("path").and_then(Value::as_str) {
         Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case("work") => doc.paths.iter().find(|sp| sp.name == n).map(|sp| &sp.path),
-        _ => doc.work_path.as_ref().or_else(|| doc.paths.first().map(|sp| &sp.path)),
+        _ => doc.work_path.as_ref().filter(|path| !path.is_empty()).or_else(|| doc.paths.first().map(|sp| &sp.path)),
     }?;
     let polys: Vec<Vec<(f32, f32)>> = photocraft_vector::flatten_path(path, 0.5)
         .into_iter()
@@ -141,10 +141,17 @@ fn canvas(s: &Session) -> Result<Rect> {
     Ok(s.active().ok_or(EngineError::NoDocument)?.doc.bounds())
 }
 
+/// The swatch Flame's custom colour starts from: RGB 255, 110, 28 (`#ff6e1c`).
+const FLAME_ORANGE: [f32; 4] = [1.0, 110.0 / 255.0, 28.0 / 255.0, 1.0];
+
 fn run_flame(s: &mut Session, p: &Value) -> Result<Value> {
     let mut m = normalized(p, &["color"]);
-    if !m.get("useCustomColor").and_then(Value::as_bool).unwrap_or(m.contains_key("color")) {
+    let custom = m.get("useCustomColor").and_then(Value::as_bool).unwrap_or(m.contains_key("color"));
+    if !custom {
         m.remove("color");
+    } else if !p.as_object().is_some_and(|o| o.contains_key("color")) {
+        // Ticking the custom colour without picking one starts from the reference's orange (#30283).
+        m.insert("color".into(), json!(FLAME_ORANGE));
     }
     m.remove("useCustomColor");
     if let Some(Value::Number(q)) = m.get("quality").cloned() {
@@ -166,7 +173,13 @@ fn run_flame(s: &mut Session, p: &Value) -> Result<Value> {
         }
     });
     let prims = render2::flame(&spec, &paths);
-    draw(s, "Flame…", p, prims, json!({ "usedPath": used_path }))
+    draw(s, "Flame", p, prims, json!({ "usedPath": used_path }))
+}
+
+/// The part of the canvas inside the selection's bounds, all of it without a selection.
+fn selected_area(s: &Session) -> Result<Rect> {
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    Ok(doc.selection.as_ref().map_or(doc.bounds(), |sel| doc.bounds().intersect(&sel.content_bounds())))
 }
 
 fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
@@ -180,9 +193,10 @@ fn run_tree(s: &mut Session, p: &Value) -> Result<Value> {
     }
     whole_numbers(&mut m, &["baseTreeType", "lightDirection", "seed"]);
     let spec: TreeSpec = spec_from(m)?;
-    let prims = render2::tree(&spec, canvas(s)?);
+    let prims = render2::tree(&spec, selected_area(s)?);
     let name = render2::tree_type_names()[(spec.base_tree_type.clamp(1, 34) - 1) as usize];
-    draw(s, "Tree…", p, prims, json!({ "treeType": name }))
+    // The History step drops the menu entry's ellipsis, as the reference names it (#32290).
+    draw(s, "Tree", p, prims, json!({ "treeType": name }))
 }
 
 fn run_frame(s: &mut Session, p: &Value) -> Result<Value> {
@@ -192,7 +206,7 @@ fn run_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let spec: FrameSpec = spec_from(m)?;
     let prims = render2::picture_frame(&spec, canvas(s)?);
     let name = render2::FRAME_STYLES[(spec.frame.clamp(1, render2::FRAME_STYLES.len() as u32) - 1) as usize];
-    draw(s, "Picture Frame…", p, prims, json!({ "frame": name }))
+    draw(s, "Picture Frame", p, prims, json!({ "frame": name }))
 }
 
 fn has_doc(s: &Session) -> std::result::Result<(), String> {
@@ -207,7 +221,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Flame…",
             menu: &["Filter", "Render"],
             shortcut: None,
-            params: r##"{"flameType":"oneFlameAlongPath|multipleFlamesAlongPath|multipleFlamesPathDirections|multipleFlamesVariousLength|candleLight|multipleFlamesOneDirection","length":1..1000=150,"randomizeLength":bool,"width":1..1000=40,"angle":-180..180=0,"interval":1..1000=60,"adjustIntervalForLoops":bool=true,"useCustomColor":bool,"color":color,"turbulent":0..100=25,"jag":0..100=25,"opacity":0..100=75,"flameLines":1..100=20,"flameBottomAlignment":0..100=20,"flameStyle":"normal|violent|flat","flameShape":"parallel|toCenter|spread|oval|pointed","randomizeShapes":bool,"seed":u32=0,"quality":"draft|low|medium|high|fine","path":text,"newLayer":bool} → {layer,newLayer,bounds,primitives,usedPath}"##,
+            params: r##"{"flameType":"oneFlameAlongPath|multipleFlamesAlongPath|multipleFlamesOneDirection|multipleFlamesPathDirections|multipleFlamesVariousLength|candleLight","length":1..1000=150,"randomizeLength":bool,"width":1..1000=40,"angle":-180..180=0,"interval":1..1000=60,"adjustIntervalForLoops":bool=true,"useCustomColor":bool,"color":color=#ff6e1c,"turbulent":0..100=25,"jag":0..100=25,"opacity":0..100=75,"flameLines":1..100=20,"flameBottomAlignment":0..100=20,"flameStyle":"normal|violent|flat","flameShape":"parallel|toCenter|spread|oval|pointed","randomizeShapes":bool,"seed":u32=0,"quality":"draft|low|medium|high|fine","path":text,"newLayer":bool} → {layer,newLayer,bounds,primitives,usedPath}"##,
             enabled: has_doc,
             run: run_flame,
             journal: true,
