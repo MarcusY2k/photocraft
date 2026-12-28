@@ -45,14 +45,59 @@ fn has_raster(s: &Session) -> Enabled {
     }
 }
 
-fn can_mask_from_transparency(s: &Session) -> Enabled {
+/// The Layer › Matting commands: a pixel layer that isn't the Background (#30578), as their menu entries have it.
+fn can_matte(s: &Session) -> Enabled {
     has_raster(s)?;
     let layer = active_layer(s)?;
+    if s.active().is_some_and(|d| d.doc.is_background(layer.id)) {
+        return Err("the Background layer has no transparent edge to matte (Layer › New › Layer from Background makes it a normal layer)".into());
+    }
+    Ok(())
+}
+
+/// Remove Black Matte and Remove White Matte: [`can_matte`], and not with the Background among the selected layers,
+/// whichever is active (#30604). Several ordinary pixel layers aren't measured and keep them on the active layer.
+fn can_remove_matte(s: &Session) -> Enabled {
+    can_matte(s)?;
+    if s.active().is_some_and(|d| d.selected_layers().iter().any(|id| d.doc.is_background(*id))) {
+        return Err("the Background layer is among the selected layers: select only the pixel layer".into());
+    }
+    Ok(())
+}
+
+fn can_mask_from_transparency(s: &Session) -> Enabled {
+    has_raster(s)?;
+    let d = s.active().ok_or("no document open")?;
+    unlocked_for_transparency_mask(&d.doc, active_layer(s)?)
+}
+
+/// From Transparency's lock rule: the layer's own locks, not a group's.
+fn unlocked_for_transparency_mask(doc: &Document, layer: &Layer) -> Enabled {
     // The Background's built-in transparency lock goes away when this command converts it.
-    if layer.locks.pixels || (layer.locks.transparency && !s.active().is_some_and(|d| d.doc.is_background(layer.id))) {
+    if layer.locks.pixels || layer.locks.all || (layer.locks.transparency && !doc.is_background(layer.id)) {
         return Err("the layer's pixels or transparency are locked".into());
     }
     Ok(())
+}
+
+/// From Transparency naming its layer is judged on that layer, not on the active one, as the run
+/// is. `None` for other commands and calls that name no layer.
+pub(crate) fn explicit_mask_from_transparency_enabled(s: &Session, id: &str, p: &Value) -> Option<Enabled> {
+    if id != "layer.layerMask.fromTransparency" {
+        return None;
+    }
+    let target = match explicit_layer(s, p) {
+        Ok(target) => target?,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    let doc = &s.active()?.doc;
+    let Some(layer) = doc.layer(target) else {
+        return Some(Err(format!("no layer with id {}", target.0)));
+    };
+    if !matches!(layer.content, LayerContent::Raster(_)) {
+        return Some(Err(format!("the layer is {} {} layer, not a pixel layer", layer.content.article(), layer.content.kind_name())));
+    }
+    Some(unlocked_for_transparency_mask(doc, layer))
 }
 
 fn has_raster_with_mask(s: &Session) -> Enabled {
@@ -157,9 +202,14 @@ fn edit_rgba(s: &mut Session, label: &str, grow: i32, f: impl FnOnce(&mut Vec<[f
 // ---------- layer masks ----------
 
 /// Layer › Layer Mask › Apply: multiply the pixels' alpha by the mask, then delete the mask.
+/// A disabled mask cuts like an enabled one, as measured in the reference (#30521).
 fn apply_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, p)?;
     s.edit("Apply Layer Mask", |doc, _| {
+        // Readers of a disabled mask see it as all white. Undo brings it back disabled.
+        if let Some(mask) = doc.layer_mut(id).and_then(|l| l.mask.as_mut()) {
+            mask.enabled = true;
+        }
         // Applying a feathered mask must bake the same softened coverage the compositor
         // displays. LayerMask::values_into accounts for density but not feather (#3044).
         let feathered = {
@@ -360,13 +410,35 @@ fn matting_defringe(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Remove Black / White Matte: un-premultiply colours that were composited over black or white.
 fn remove_matte(s: &mut Session, white: bool) -> Result<Value> {
-    edit_rgba(s, if white { "Remove White Matte" } else { "Remove Black Matte" }, 0, |px, _| {
-        for q in px.iter_mut().filter(|q| q[3] > 0.0 && q[3] < 1.0) {
-            let a = q[3];
-            for v in &mut q[..3] {
-                *v = if white { (*v - (1.0 - a)) / a } else { *v / a }.clamp(0.0, 1.0);
-            }
+    let id = layer_param(s, &Value::Null)?;
+    let label = if white { "Remove White Matte" } else { "Remove Black Matte" };
+    s.edit(label, |doc, _| {
+        let bounds = doc.bounds();
+        let surf = crate::commands::paint_surface(doc, id, &Value::Null)?;
+        let r = surf.content_bounds().intersect(&bounds);
+        if r.is_empty() {
+            return Ok(Value::Null);
         }
+        let fmt = surf.format();
+        let mut pixels = surf.try_read_region(r)?;
+        for px in pixels.chunks_exact_mut(fmt.channels()) {
+            let a = if fmt.alpha { px[fmt.mode.color_channels()] } else { 1.0 };
+            let partial = a > 0.0 && a < 1.0;
+            // An RGB round trip changes even untouched CMYK inks, including those hidden by zero alpha.
+            if fmt.mode == ColorMode::Cmyk && !partial {
+                continue;
+            }
+            let mut q = to_rgba(&fmt, px);
+            if partial {
+                for v in &mut q[..3] {
+                    *v = if white { (*v - (1.0 - a)) / a } else { *v / a }.clamp(0.0, 1.0);
+                }
+            }
+            from_rgba_into(&fmt, q, px);
+        }
+        surf.try_write_region(r, &pixels)?;
+        surf.prune();
+        Ok(Value::Null)
     })
 }
 
@@ -535,7 +607,7 @@ fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The path is stored in the document: shown only when it would be followed.
     let file =
-        crate::doc_path::resolve_in(path, d.path.as_deref().map(std::path::Path::new)).map_err(|why| crate::doc_path::refusal("the linked file", path, why))?;
+        crate::doc_path::resolve_in(path, d.link_path().map(std::path::Path::new)).map_err(|why| crate::doc_path::refusal("the linked file", path, why))?;
     reveal(&file.to_string_lossy(), p.get("dryRun").and_then(Value::as_bool).unwrap_or(false))
 }
 
@@ -1428,15 +1500,15 @@ pub fn specs() -> Vec<CommandSpec> {
             hide_selection
         ),
         spec!("layer.maskAllObjects", "Mask All Objects", ["Layer"], r##"{"layer":id?}"##, has_layer, mask_all_objects),
-        spec!("layer.matting.defringe", "Defringe…", ["Layer", "Matting"], r##"{"width":1..200=1}"##, has_raster, matting_defringe),
-        spec!("layer.matting.removeBlackMatte", "Remove Black Matte", ["Layer", "Matting"], "{}", has_raster, |s, _| remove_matte(s, false)),
-        spec!("layer.matting.removeWhiteMatte", "Remove White Matte", ["Layer", "Matting"], "{}", has_raster, |s, _| remove_matte(s, true)),
+        spec!("layer.matting.defringe", "Defringe…", ["Layer", "Matting"], r##"{"width":1..200=1}"##, can_matte, matting_defringe),
+        spec!("layer.matting.removeBlackMatte", "Remove Black Matte", ["Layer", "Matting"], "{}", can_remove_matte, |s, _| remove_matte(s, false)),
+        spec!("layer.matting.removeWhiteMatte", "Remove White Matte", ["Layer", "Matting"], "{}", can_remove_matte, |s, _| remove_matte(s, true)),
         spec!(
             "layer.matting.colorDecontaminate",
             "Color Decontaminate…",
             ["Layer", "Matting"],
             r##"{"amount":0..100=100,"radius":1..100=4}"##,
-            has_raster,
+            can_matte,
             color_decontaminate
         ),
         stack_spec!("entropy", "Entropy", Some(StackMode::Entropy)),
@@ -1548,6 +1620,9 @@ mod global_light_background_only_tests;
 #[cfg(test)]
 mod global_light_new_document_default_tests;
 #[cfg(test)]
+#[path = "layer_mask_apply_disabled_tests.rs"]
+mod layer_mask_apply_disabled_tests;
+#[cfg(test)]
 #[path = "layer_mask_apply_pixel_lock_tests.rs"]
 mod layer_mask_apply_pixel_lock_tests;
 #[cfg(test)]
@@ -1568,5 +1643,17 @@ mod tests;
 mod scale_effects_rounding_tests;
 
 #[cfg(test)]
+#[path = "matting_background_tests.rs"]
+mod matting_background_tests;
+
+#[cfg(test)]
+#[path = "remove_matte_selected_layers_tests.rs"]
+mod remove_matte_selected_layers_tests;
+
+#[cfg(test)]
 #[path = "layer_mask_from_transparency_locks_tests.rs"]
 mod layer_mask_from_transparency_locks_tests;
+
+#[cfg(test)]
+#[path = "remove_matte_cmyk_tests.rs"]
+mod remove_matte_cmyk_tests;
