@@ -182,6 +182,7 @@ pub(super) fn finish(s: &mut Session, settings: CameraRaw) -> Result<Option<&'st
         }
     }
     if !params.is_empty() {
+        params.insert(crate::lens_cmds::OPEN_DEVELOP.into(), Value::Bool(true));
         s.execute("filter.cameraRaw", Value::Object(params))?;
     }
     let notice = apply_raw_color_space(s, &defaults)?;
@@ -205,3 +206,7 @@ mod raw_defaults_spaces_tests;
 #[cfg(test)]
 #[path = "raw_defaults_cmyk_tests.rs"]
 mod raw_defaults_cmyk_tests;
+
+#[cfg(test)]
+#[path = "raw_open_last_filter_tests.rs"]
+mod raw_open_last_filter_tests;
