@@ -38,6 +38,8 @@ const DIALOG_RANGES: &[(&str, &str)] = &[
     // A scripted Dust & Scratches past the dialog's range runs with the closest allowed value (#29584).
     ("filter.noise.dustAndScratches", "radius"),
     ("filter.noise.dustAndScratches", "threshold"),
+    // Median scripts use the nearest radius the dialog accepts (#30816).
+    ("filter.noise.median", "radius"),
     // A scripted Wave past the dialog's range runs with the closest allowed value (#32483).
     ("filter.distort.wave", "generators"),
     ("filter.distort.wave", "wavelengthMin"),
@@ -87,11 +89,22 @@ pub(crate) fn validate_params(id: &str, params: &Value) -> Result<()> {
             {
                 (value.is_number() || (value.is_null() && p.optional()), "a number".into())
             }
+            // Use Legacy widens Contrast to -100..100 (see `adjust_params::from_params`), past the
+            // documented -50..100 of the modern mode (#14346).
+            (Some(p), "contrast") if id == "image.adjustments.brightnessContrast" && map.get("legacy") == Some(&Value::Bool(true)) => {
+                (value.as_f64().is_some_and(|n| (-100.0..=100.0).contains(&n)) || (value.is_null() && p.optional()), "a number in -100..100".into())
+            }
             (Some(_), "hue") if id == "image.adjustments.hueSaturation" => {
                 let colorize = map.get("colorize").and_then(Value::as_bool) == Some(true);
                 let (min, max) = crate::adjust_params::hue_saturation_bounds(colorize);
                 let valid = value.as_f64().is_some_and(|hue| (f64::from(min)..=f64::from(max)).contains(&hue));
                 (valid, format!("a number in {min}..{max}"))
+            }
+            // Lens Correction returns the Scale Auto Scale resolved past 150 with its `_resolvedScale`
+            // record: sent back, that Scale is valid up to the record, as the parser clamps it.
+            (Some(_), "scale") if id == crate::lens_cmds::LENS && map.contains_key(crate::lens_cmds::RESOLVED_SCALE) => {
+                let max = crate::lens_cmds::scale_limit(map.get(crate::lens_cmds::RESOLVED_SCALE));
+                (value.as_f64().is_some_and(|scale| (50.0..=max).contains(&scale)), format!("a number in 50..{max}"))
             }
             (Some(_), "shapeId" | "shapeName") if id == "filter.blur.shapeBlur" => (value.as_str().is_some_and(|s| !s.is_empty()), "a nonempty string".into()),
             (Some(_), "shapePath") if id == "filter.blur.shapeBlur" => {

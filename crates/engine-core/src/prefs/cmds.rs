@@ -17,12 +17,14 @@ pub const PIXEL_ASPECT_RATIOS_COPY_SECTION: &str = "photocraft.pixel-aspect-rati
 /// Preference entries used by the app's "Don't show again" warnings.
 pub const WARNING_DIALOG_KEYS: &[&str] = &[
     "layer.delete.confirmation",
+    "layer.delete.menuConfirmation",
     "path.deleteAnchor.liveShape",
     "edit.assignProfile.layers",
     "edit.freeTransform.videoLayer",
     "edit.freeTransform.smartFilters",
     "edit.transform.warpGrid.discard",
     "notes.delete.confirmation",
+    "measurementLog.delete.confirmation",
     "type.characterStyle.delete.confirmation",
     "contentAwareMove.noPixelsSelected",
     "layer.blankVideo.noPixelsSelected",
@@ -32,11 +34,13 @@ pub const WARNING_DIALOG_KEYS: &[&str] = &[
     "rectMarquee.noPixelsSelected",
     "lineMarquee.noPixelsSelected",
     "polygonLasso.noPixelsSelected",
+    "lasso.noPixelsSelected",
     "magicWand.noPixelsSelected",
     "objectSelection.notFound",
     "adjustmentBrush.notFound",
     "layer.layerMask.replace",
     "layer.flattenImage.hiddenLayers",
+    "filter.convertForSmartFilters.info",
     "edit.purge.confirmation",
     "view.screenMode.fullScreen.notice",
     "view.pixelAspectRatioCorrection.note",
@@ -209,6 +213,7 @@ fn prefs_reset(s: &mut Session, p: &Value) -> Result<Value> {
         if candidate.actions.create_single_history_state != s.prefs().actions.create_single_history_state && crate::action_history::history_policy_in_use(s) {
             return Err(bad("prefs.reset", "cannot change action history settings during playback"));
         }
+        super::saved::keeps_deleted_workspaces(s.prefs(), &candidate).map_err(|e| bad("prefs.reset", e))?;
     }
     match path {
         Some("colorSettings") => {
@@ -564,7 +569,7 @@ pub fn specs() -> Vec<CommandSpec> {
         section!("edit.preferences.workspace", "Workspace…"),
         section!("edit.preferences.notifications", "Notifications…"),
         section!("edit.preferences.tools", "Tools…"),
-        section!("edit.preferences.historyLog", "History Log…"),
+        section!("edit.preferences.historyLog", "History & Content Credentials…"),
         section!("edit.preferences.fileHandling", "File Handling…"),
         section!("edit.preferences.export", "Export…"),
         section!("edit.preferences.performance", "Performance…"),
