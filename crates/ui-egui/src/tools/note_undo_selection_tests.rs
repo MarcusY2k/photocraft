@@ -21,7 +21,7 @@ fn app_with_notes() -> Box<PhotocraftApp> {
         app.run("notes.add", json!({"x": x, "y": y, "text": format!("note {}", i + 1)})).unwrap();
     }
     app.ui.tool = Tool::Note;
-    app.ui.analysis.note_selected = None;
+    select_note(&mut app, None);
     app
 }
 
@@ -61,19 +61,19 @@ fn confirm_delete(app: &mut PhotocraftApp) {
 fn undoing_a_trash_deletion_selects_the_restored_note() {
     for i in 0..3 {
         let mut h = panel_harness();
-        h.state_mut().ui.analysis.note_selected = Some(i);
+        select_note(h.state_mut(), Some(i));
         h.run_steps(3);
         h.get_by_label("Delete note").click();
         h.run_steps(3);
         confirm_delete(h.state_mut());
         h.run_steps(3);
-        assert_eq!((notes(h.state()), h.state().ui.analysis.note_selected), (2, None), "note {}: deleted, nothing selected", i + 1);
+        assert_eq!((notes(h.state()), selected_note(h.state())), (2, None), "note {}: deleted, nothing selected", i + 1);
 
         h.state_mut().run("edit.undo", json!({})).unwrap();
         h.run_steps(3);
         let app = h.state();
         assert_eq!(notes(app), 3, "note {}: back", i + 1);
-        assert_eq!(app.ui.analysis.note_selected, Some(i), "note {}: selected again", i + 1);
+        assert_eq!(selected_note(app), Some(i), "note {}: selected again", i + 1);
         assert_eq!(text(app, i), format!("note {}", i + 1), "the restored note is the one selected");
         let counter = format!("{} / 3", i + 1);
         assert!(h.query_by_label(&counter).is_some(), "the panel shows {counter}");
@@ -91,15 +91,15 @@ fn undoing_a_delete_key_deletion_selects_the_restored_note() {
         crate::canvas::testing::move_to(&mut app, at, egui::Modifiers::NONE);
         crate::canvas::testing::press(&mut app, at, egui::Modifiers::NONE);
         crate::canvas::testing::release(&mut app, at, egui::Modifiers::NONE);
-        assert_eq!(app.ui.analysis.note_selected, Some(i), "the click selected note {}", i + 1);
+        assert_eq!(selected_note(&app), Some(i), "the click selected note {}", i + 1);
         crate::canvas::testing::frame(&mut app);
         crate::canvas::testing::key(&mut app, egui::Key::Delete, egui::Modifiers::NONE);
         confirm_delete(&mut app);
-        assert_eq!((notes(&app), app.ui.analysis.note_selected), (2, None), "note {}: deleted, nothing selected", i + 1);
+        assert_eq!((notes(&app), selected_note(&app)), (2, None), "note {}: deleted, nothing selected", i + 1);
 
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(notes(&app), 3);
-        assert_eq!(app.ui.analysis.note_selected, Some(i), "note {}: selected again", i + 1);
+        assert_eq!(selected_note(&app), Some(i), "note {}: selected again", i + 1);
         assert_eq!(text(&app, i), format!("note {}", i + 1));
     }
 }
@@ -110,11 +110,11 @@ fn undoing_a_deletion_without_the_alert_selects_the_restored_note() {
     app.session.edit_prefs(|prefs| {
         prefs.dialogs.insert(note_alerts::DELETE_NOTE_PREF.into(), json!({"skip": true}));
     });
-    app.ui.analysis.note_selected = Some(1);
+    select_note(&mut app, Some(1));
     note_alerts::ask_delete_note(&mut app, 1);
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (2, None));
+    assert_eq!((notes(&app), selected_note(&app)), (2, None));
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(1)));
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(1)));
 }
 
 #[test]
@@ -125,35 +125,35 @@ fn undoing_another_step_keeps_the_selection() {
     });
     note_alerts::ask_delete_note(&mut app, 0);
     // Note 3 is now the second of two; a new layer, then its undo, leaves it selected.
-    app.ui.analysis.note_selected = Some(1);
+    select_note(&mut app, Some(1));
     app.run("layer.new.layer", json!({"name": "More ink"})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.ui.analysis.note_selected, Some(1), "an unrelated undo keeps the selection");
+    assert_eq!(selected_note(&app), Some(1), "an unrelated undo keeps the selection");
     // A note edit and its undo keep it too.
     app.run("notes.set", json!({"index": 0, "text": "changed"})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.ui.analysis.note_selected, Some(1));
+    assert_eq!(selected_note(&app), Some(1));
     // The deletion's undo selects the restored note.
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(0)));
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(0)));
     // Nothing selected and an unrelated step undone: still nothing selected.
-    app.ui.analysis.note_selected = None;
+    select_note(&mut app, None);
     app.run("layer.new.layer", json!({"name": "Again"})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.ui.analysis.note_selected, None);
+    assert_eq!(selected_note(&app), None);
 }
 
 #[test]
 fn undoing_clear_all_selects_nothing() {
     let mut app = app_with_notes();
-    app.ui.analysis.note_selected = Some(2);
+    select_note(&mut app, Some(2));
     note_alerts::ask_clear_notes(&mut app);
     let id = crate::dialogs::alerts::prompt_tagged::<NoteQuestion>(&app).expect("the alert");
     let ctx = app.ctx().clone();
     crate::dialogs::confirm(&mut app, &ctx, id).unwrap();
     assert_eq!(notes(&app), 0);
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, None), "as before: not measured");
+    assert_eq!((notes(&app), selected_note(&app)), (3, None), "as before: not measured");
 }
 
 #[test]
@@ -167,14 +167,14 @@ fn undoing_clear_all_after_an_undone_deletion_selects_nothing() {
     note_alerts::ask_delete_note(&mut app, 1);
     note_alerts::ask_delete_note(&mut app, 0);
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (1, Some(0)));
+    assert_eq!((notes(&app), selected_note(&app)), (1, Some(0)));
     note_alerts::ask_clear_notes(&mut app);
     let id = crate::dialogs::alerts::prompt_tagged::<NoteQuestion>(&app).expect("the alert");
     let ctx = app.ctx().clone();
     crate::dialogs::confirm(&mut app, &ctx, id).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (0, None));
+    assert_eq!((notes(&app), selected_note(&app)), (0, None));
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (1, None), "Clear All's undo selects nothing");
+    assert_eq!((notes(&app), selected_note(&app)), (1, None), "Clear All's undo selects nothing");
 }
 
 /// Deletes note `index` without the alert.
@@ -192,13 +192,13 @@ fn undoing_several_deletions_in_a_row_selects_nothing_after_the_first() {
     delete_quietly(&mut app, 0);
     assert_eq!(notes(&app), 1);
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (2, Some(0)), "the first undo selects the restored note");
+    assert_eq!((notes(&app), selected_note(&app)), (2, Some(0)), "the first undo selects the restored note");
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, None), "the second, straight after, selects nothing");
+    assert_eq!((notes(&app), selected_note(&app)), (3, None), "the second, straight after, selects nothing");
     // Redo and undo again: the deletion is undone on its own, so its note is selected.
     app.run("edit.redo", json!({})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(0)));
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(0)));
 }
 
 #[test]
@@ -208,12 +208,12 @@ fn undoing_a_step_named_like_the_deletion_keeps_the_selection() {
     // A snapshot of the two notes, named like the deletion's History step.
     let snapshot = app.run("history.newSnapshot", json!({"name": "Delete Note"})).unwrap()["snapshot"].clone();
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(2)));
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(2)));
     app.run("history.selectSnapshot", json!({"snapshot": snapshot})).unwrap();
     assert_eq!(notes(&app), 2);
-    app.ui.analysis.note_selected = Some(0);
+    select_note(&mut app, Some(0));
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(0)), "the snapshot's undo is not the deletion's");
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(0)), "the snapshot's undo is not the deletion's");
 }
 
 #[test]
@@ -221,9 +221,9 @@ fn legacy_undo_of_a_deletion_selects_the_restored_note() {
     let mut app = app_with_notes();
     app.session.edit_prefs(|prefs| prefs.legacy_undo_keys = true);
     delete_quietly(&mut app, 1);
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (2, None));
+    assert_eq!((notes(&app), selected_note(&app)), (2, None));
     app.run("edit.toggleLastState", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(1)));
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(1)));
 }
 
 #[test]
@@ -232,11 +232,11 @@ fn an_unrelated_undo_between_two_deletion_undos_does_not_suppress_the_selection(
     delete_quietly(&mut app, 0);
     delete_quietly(&mut app, 0);
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.ui.analysis.note_selected, Some(0));
+    assert_eq!(selected_note(&app), Some(0));
     app.run("layer.new.layer", json!({"name": "More ink"})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(&app), app.ui.analysis.note_selected), (3, Some(0)), "the undo after the layer's selects the note again");
+    assert_eq!((notes(&app), selected_note(&app)), (3, Some(0)), "the undo after the layer's selects the note again");
 }
 
 #[test]
@@ -247,14 +247,14 @@ fn picking_a_note_between_two_deletion_undos_does_not_suppress_the_selection() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     // Note 2 (index 0 of two) is selected; the arrows step to note 3 and back to it.
     h.run_steps(3);
-    h.get_by_label("Next note").click();
+    h.get_by_label("Select next note").click();
     h.run_steps(3);
-    assert_eq!(h.state().ui.analysis.note_selected, Some(1));
-    h.get_by_label("Previous note").click();
+    assert_eq!(selected_note(h.state()), Some(1));
+    h.get_by_label("Select previous note").click();
     h.run_steps(3);
-    assert_eq!(h.state().ui.analysis.note_selected, Some(0));
+    assert_eq!(selected_note(h.state()), Some(0));
     h.state_mut().run("edit.undo", json!({})).unwrap();
-    assert_eq!((notes(h.state()), h.state().ui.analysis.note_selected), (3, Some(0)), "the picked note does not count as a run");
+    assert_eq!((notes(h.state()), selected_note(h.state())), (3, Some(0)), "the picked note does not count as a run");
 }
 
 #[test]
