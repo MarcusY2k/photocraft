@@ -125,6 +125,16 @@ fn opt_blob(b: &Option<Arc<Vec<u8>>>, sink: &mut dyn Sink) -> Option<Hash> {
     b.as_ref().map(|b| sink.blob(b))
 }
 
+/// The fractional widths setting (`/EngineDict /UseFractionalGlyphWidths`) in the EngineData of
+/// a type layer's `TySh` block, if it has one.
+fn tysh_fractional_widths(tysh: &[u8]) -> Option<bool> {
+    let t = craft_psd::text::envelope::parse_tysh(tysh)?;
+    let Some(craft_psd::descriptor::Value::RawData(data)) = t.text.get("EngineData") else {
+        return None;
+    };
+    craft_psd::engine_data::parse(data).ok()?.path(&["EngineDict", "UseFractionalGlyphWidths"]).and_then(craft_psd::engine_data::Value::as_bool)
+}
+
 fn video_m(v: &photocraft_doc::VideoData, sink: &mut dyn Sink) -> crate::manifest::VideoDataM {
     crate::manifest::VideoDataM {
         frames: v.frames.iter().map(|f| surface_m(f, sink)).collect(),
@@ -161,7 +171,10 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             orientation: t.orientation,
             antialias: t.antialias,
             warp: t.warp.clone(),
+            fractional_widths: (!t.fractional_widths).then_some(false),
             dynamic: t.dynamic.map(photocraft_doc::text::DynamicText::normalized),
+            hyphenation_limits: true,
+            hanging_punctuation: true,
         },
         LayerContent::Shape(s) => ContentM::Shape {
             fill: s.fill.clone(),
@@ -212,8 +225,10 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
             warp: s.warp.clone(),
             stack_mode: s.stack_mode,
             interpolation: s.interpolation,
+            drawn_interpolation: s.drawn_interpolation,
             perspective: s.perspective,
         },
+        LayerContent::Filter(f) => ContentM::Filter { filter: f.clone() },
     };
     LayerM {
         id: l.id.0,
@@ -251,6 +266,13 @@ fn layer_m(l: &Layer, sink: &mut dyn Sink) -> LayerM {
         advanced: l.advanced,
         video: l.video.as_ref().map(|v| video_m(v, sink)),
         xmp: l.xmp.as_deref().map(str::to_string),
+        // One with no variations, or showing one it doesn't have, would not load again: it is
+        // saved as the pixels it shows.
+        generative: l.generative.as_ref().filter(|g| g.shown().is_some()).map(|g| crate::manifest::GenerativeM {
+            prompt: g.prompt.clone(),
+            variations: g.variations.iter().map(|v| surface_m(v, sink)).collect(),
+            selected: g.selected,
+        }),
     }
 }
 
@@ -333,6 +355,7 @@ pub(crate) fn doc_m(d: &Document, sink: &mut dyn Sink) -> Result<DocM> {
         variables: d.variables.clone(),
         timeline: d.timeline.clone(),
         file_encoding: d.file_encoding,
+        content_credentials: d.content_credentials,
         layer_comps: d.layer_comps.iter().map(|c| comp_m(c, sink)).collect(),
         last_applied_comp: d.last_applied_comp,
         last_document_state: d.last_document_state.as_ref().map(|c| comp_m(c, sink)),
@@ -401,6 +424,14 @@ impl Loader<'_> {
         }
         let original_frames = m.original_frames.as_ref().map(|source| source.iter().map(|f| self.surface(f)).collect::<Result<Vec<_>>>()).transpose()?;
         Ok(photocraft_doc::VideoData { frames, original_frames, source: m.source.clone(), fps: m.fps, show_altered: m.show_altered })
+    }
+
+    fn generative(&mut self, m: &crate::manifest::GenerativeM) -> Result<Arc<photocraft_doc::Generative>> {
+        let variations = m.variations.iter().map(|v| self.surface(v)).collect::<Result<Vec<_>>>()?;
+        if m.selected >= variations.len() {
+            return Err(FormatError::corrupt("a generative layer selects a variation it doesn't have"));
+        }
+        Ok(Arc::new(photocraft_doc::Generative { prompt: m.prompt.clone(), variations, selected: m.selected }))
     }
 
     fn surface(&mut self, m: &SurfaceM) -> Result<Surface> {
@@ -547,24 +578,36 @@ impl Loader<'_> {
                 orientation,
                 antialias,
                 warp,
+                fractional_widths,
                 dynamic,
-            } => LayerContent::Text(TextLayer {
-                text: text.clone(),
-                font_family: font_family.clone(),
-                size_pt: *size_pt,
-                color: *color,
-                transform: *transform,
-                cache: self.opt_surface(cache)?,
-                cache_from_file: *cache_from_file,
-                psd_raw: self.opt_blob(psd_raw)?,
-                runs: runs.clone(),
-                paragraphs: paragraphs.clone(),
-                shape: shape.clone(),
-                orientation: *orientation,
-                antialias: *antialias,
-                warp: warp.clone(),
-                dynamic: dynamic.map(photocraft_doc::text::DynamicText::normalized),
-            }),
+                hyphenation_limits: _,
+                hanging_punctuation: _,
+            } => {
+                let cache = self.opt_surface(cache)?;
+                let psd_raw = self.opt_blob(psd_raw)?;
+                // Not in the manifest: on, or what the layer's `TySh` says for a document saved
+                // before the manifest kept the setting, so its next re-render keeps it (#5608).
+                let fractional_widths =
+                    fractional_widths.unwrap_or_else(|| psd_raw.as_deref().and_then(|raw| tysh_fractional_widths(raw.as_slice())) != Some(false));
+                LayerContent::Text(TextLayer {
+                    text: text.clone(),
+                    font_family: font_family.clone(),
+                    size_pt: *size_pt,
+                    color: *color,
+                    transform: *transform,
+                    cache,
+                    cache_from_file: *cache_from_file,
+                    psd_raw,
+                    runs: runs.clone(),
+                    paragraphs: paragraphs.clone(),
+                    shape: shape.clone(),
+                    orientation: *orientation,
+                    antialias: *antialias,
+                    warp: warp.clone(),
+                    fractional_widths,
+                    dynamic: dynamic.map(photocraft_doc::text::DynamicText::normalized),
+                })
+            }
             ContentM::Shape { fill, cache, psd_raw, path, stroke, use_aligned_rendering, live, arrow_live, triangle_live, density, feather } => {
                 LayerContent::Shape(ShapeLayer {
                     path: path.clone(),
@@ -598,6 +641,7 @@ impl Loader<'_> {
                 warp,
                 stack_mode,
                 interpolation,
+                drawn_interpolation,
                 perspective,
             } => LayerContent::Smart(SmartObject {
                 contents_id: self.contents_id(*contents_id, source),
@@ -631,11 +675,14 @@ impl Loader<'_> {
                     }),
                     None => None,
                 },
+                filter_mask_deleted: false,
                 warp: warp.clone().filter(|w| w.mesh.as_ref().is_none_or(|m| m.is_valid())),
                 stack_mode: *stack_mode,
                 interpolation: *interpolation,
+                drawn_interpolation: *drawn_interpolation,
                 perspective: perspective.filter(|p| p.iter().all(|v| v.is_finite())),
             }),
+            ContentM::Filter { filter } => LayerContent::Filter(filter.clone()),
         };
         let mask = match &m.mask {
             Some(mm) => {
@@ -682,6 +729,7 @@ impl Loader<'_> {
             advanced: m.advanced,
             video: m.video.as_ref().map(|v| self.video(v)).transpose()?,
             xmp: m.xmp.as_deref().map(Arc::from),
+            generative: m.generative.as_ref().map(|g| self.generative(g)).transpose()?,
         })
     }
 
@@ -727,6 +775,7 @@ impl Loader<'_> {
             psd_resources: Vec::new(),
             psd_global_blocks: Vec::new(),
             linked_stamps: m.metadata.linked_stamps.iter().map(|l| (l.path.clone(), linked_stamp(l))).collect(),
+            psd_merged: None,
         };
         for (id, n, h) in &m.metadata.psd_resources {
             md.psd_resources.push((*id, n.clone(), self.fetch.blob(h)?));
@@ -790,6 +839,7 @@ impl Loader<'_> {
             mode: m.mode,
             depth: m.depth,
             icc_profile: self.opt_blob(&m.icc_profile)?,
+            gray_before_linear: None,
             layers: layers.into(),
             channels,
             guides: m.guides.clone(),
@@ -811,6 +861,7 @@ impl Loader<'_> {
             variables,
             timeline: m.timeline.clone(),
             file_encoding: m.file_encoding,
+            content_credentials: m.content_credentials,
             layer_comps,
             last_applied_comp: m.last_applied_comp,
             last_document_state,
@@ -818,7 +869,29 @@ impl Loader<'_> {
             notes: m.notes.clone(),
             text_styles: m.text_styles.clone(),
             slices,
+            from_artboard: Vec::new(),
+            canvas_state: Default::default(),
         };
+        // A type layer saved before paragraphs kept their hyphenation limits holds the limits'
+        // defaults in them; the limits are in its kept type data and the document's shared text
+        // block, which an unedited PSD export compares them with (#29151). One saved before they
+        // kept hanging punctuation has it off, and its type data says what the file had (#31472).
+        let mut legacy = Vec::new();
+        legacy_paragraph_layers(&m.layers, &mut legacy);
+        if !legacy.is_empty() {
+            let txt2 = m
+                .metadata
+                .psd_global_blocks
+                .iter()
+                .find(|(_, k, _)| key4(k).is_ok_and(|k| &k == b"Txt2"))
+                .and_then(|(_, _, h)| self.fetch.blob(h).ok())
+                .and_then(|data| crate::legacy_hyphenation::parse_txt2(&data));
+            for (raw, missing) in legacy {
+                if let Some(LayerContent::Text(t)) = self.id_map.get(&raw).and_then(|id| doc.layer_mut(*id)).map(|l| &mut l.content) {
+                    crate::legacy_hyphenation::restore(t, txt2.as_ref(), missing);
+                }
+            }
+        }
         // Saved only while they held for the layer as saved, so they pair with its pixels as
         // loaded. Optional side data: indices of a layer the file doesn't hold, or damaged ones,
         // are dropped (Color Table then maps by nearest colour) rather than failing the open.
@@ -832,6 +905,20 @@ impl Loader<'_> {
 
     fn channel(&mut self, c: &ChannelM) -> Result<AlphaChannel> {
         Ok(AlphaChannel { name: c.name.clone(), surface: self.surface(&c.surface)?, spot: c.spot, color: c.color, opacity: c.opacity, indicates: c.indicates })
+    }
+}
+
+/// The ids of the type layers in `layers` (and their groups) that carry type data but were saved
+/// before paragraphs kept their hyphenation limits or hanging punctuation, with what they lack.
+fn legacy_paragraph_layers(layers: &[LayerM], out: &mut Vec<(u64, crate::legacy_hyphenation::Missing)>) {
+    for l in layers {
+        match &l.content {
+            ContentM::Text { psd_raw: Some(_), hyphenation_limits, hanging_punctuation, .. } if !(*hyphenation_limits && *hanging_punctuation) => {
+                out.push((l.id, crate::legacy_hyphenation::Missing { limits: !hyphenation_limits, hanging: !hanging_punctuation }));
+            }
+            ContentM::Group { children, .. } => legacy_paragraph_layers(children, out),
+            _ => {}
+        }
     }
 }
 

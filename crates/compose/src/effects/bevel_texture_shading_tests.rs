@@ -109,6 +109,7 @@ fn stroke_emboss_keeps_the_older_texture_gain() {
         position: StrokePosition::Inside,
         paint: FxPaint::Color(Color::BLACK),
         overprint: false,
+        fill: Default::default(),
     });
     let mut b = bevel(1.0, 1.0, false);
     b.style = BevelStyle::StrokeEmboss;
