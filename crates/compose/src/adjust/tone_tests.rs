@@ -608,6 +608,40 @@ fn hue_ranges_apply_in_full_to_dull_colours() {
     assert!((p[0] - p[1]).abs() < 1e-6 && (p[1] - p[2]).abs() < 1e-6 && (p[0] - (0.4 + 0.6 * 0.17)).abs() < 1e-4, "{p:?}");
 }
 
+/// Photoshop's own render (merged image of psd-tools `adjustments/huesaturation_rgb.psd`, layer
+/// "Hue/Saturation 2" over cyans): a range's Lightness comes before its hue and saturation change.
+/// Cyans there lowers the Lightness by 91 and raises the Saturation by 20, so the cyan is darkened
+/// before its saturation is scaled; the other way round it came out about 10 levels too dark.
+#[test]
+fn a_range_lightens_before_its_hue_and_saturation_change() {
+    let range = |hue: f32, saturation: f32, lightness: f32, bounds: [f32; 4]| HueRange { hue, saturation, lightness, bounds };
+    let adj = Adjustment::HueSaturation {
+        hue: -27.0,
+        saturation: 0.0,
+        lightness: 10.0,
+        colorize: false,
+        ranges: [
+            range(19.0, 14.0, 26.0, [-45.0, -15.0, 15.0, 90.0]),
+            range(-38.0, 93.0, 27.0, [-30.0, -1.0, 29.0, 59.0]),
+            HueRange::neutral(2),
+            range(-17.0, 20.0, -91.0, [135.0, 165.0, 195.0, 225.0]),
+            range(38.0, -78.0, 43.0, [222.0, 260.0, 353.0, 383.0]),
+            range(36.0, 0.0, -26.0, [-85.0, -49.0, 50.0, 137.0]),
+        ],
+        inactive: None,
+    };
+    let measured = [([128u8, 228, 235], [139u8, 150, 143]), ([79, 223, 234], [94, 110, 99]), ([30, 222, 236], [50, 71, 57])];
+    for (input, want) in measured {
+        let c = input.map(|v| v as f32 / 255.0);
+        let mut b = Buffer { rect: Rect::new(0, 0, 1, 1), px: vec![[c[0], c[1], c[2], 1.0]] };
+        apply(&adj, &mut b);
+        for (i, w) in want.iter().enumerate() {
+            let got = b.px[0][i] * 255.0;
+            assert!((got - *w as f32).abs() <= 1.5, "{input:?} channel {i}: {got} vs {w}");
+        }
+    }
+}
+
 #[test]
 fn black_white_weights() {
     let d = [40.0, 60.0, 40.0, 60.0, 20.0, 80.0];
@@ -779,7 +813,7 @@ fn lab_hue_saturation_range_lightness_leaves_greys_alone() {
     for r in &mut ranges {
         r.lightness = -50.0;
     }
-    let table = hue_range_tables(&ranges);
+    let table = hue_range_tables(&ranges, None);
     let neutral = 128.0 / 255.0;
     // Exactly neutral and with the float noise a round trip through RGB leaves behind.
     for (da, db) in [(0.0, 0.0), (-0.0002, 0.00005), (0.0002, -0.0002)] {
@@ -804,7 +838,7 @@ fn lab_hue_saturation_ranges_hit_the_colours_they_are_named_for() {
         for edited in 0..6 {
             let mut ranges = HueRange::defaults();
             ranges[edited].lightness = -50.0;
-            let table = hue_range_tables(&ranges);
+            let table = hue_range_tables(&ranges, None);
             let mut ch = [l / 100.0, (a + 128.0) / 255.0, (b + 128.0) / 255.0];
             lab_hue_saturation(&mut ch, 0.0, 0.0, 0.0, Some(&table));
             let darkened = ch[0] < l / 100.0 - 0.01;
@@ -1084,4 +1118,88 @@ fn other_modes_and_adjustments_keep_the_screen_colour_path() {
         }
     }
     assert!(t.px[0][1] == 2.0);
+}
+
+/// Contrast 100 with Use Legacy is a threshold in whole levels: a pixel that reaches the pivot
+/// after brightness is white, one level short of it is black, for every level and brightness
+/// (the f32 values divided by 255 round differently on the two sides of the comparison).
+#[test]
+fn legacy_contrast_100_threshold_compares_whole_levels() {
+    let white_at = |v: u32, b: i32, p: u32| {
+        let mut buf = Buffer::filled(crate::Rect::new(0, 0, 1, 1), [v as f32 / 255.0, v as f32 / 255.0, v as f32 / 255.0, 1.0]);
+        apply_legacy_brightness_contrast_pivoted(&mut buf, b as f32, 100.0, p as f32 / 255.0);
+        buf.px[0][0] > 0.5
+    };
+    for p in 1..=255u32 {
+        for b in -150..=150i32 {
+            let v = p as i32 - b;
+            if (1..=255).contains(&v) {
+                assert!(white_at(v as u32, b, p), "level {v} + {b} reaches pivot {p}");
+                assert!(!white_at(v as u32 - 1, b, p), "level {} + {b} is short of pivot {p}", v - 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_contrast_100_threshold_rounds_a_fractional_brightness() {
+    let white_at = |v: u32, b: f32| {
+        let mut buf = Buffer::filled(crate::Rect::new(0, 0, 1, 1), [v as f32 / 255.0, v as f32 / 255.0, v as f32 / 255.0, 1.0]);
+        apply_legacy_brightness_contrast_pivoted(&mut buf, b, 100.0, 100.0 / 255.0);
+        buf.px[0][0] > 0.5
+    };
+    for b in [0.4, -0.4] {
+        assert!(white_at(100, b), "brightness {b} is a whole 0");
+        assert!(!white_at(99, b), "brightness {b} is a whole 0");
+    }
+}
+
+#[test]
+fn legacy_pivoted_fractional_contrast_below_100_keeps_the_pivot_gray() {
+    for (level, expected) in [(127.0, 0.0), (128.0, 128.0), (129.0, 255.0)] {
+        let v = level / 255.0;
+        let mut buf = Buffer::filled(crate::Rect::new(0, 0, 1, 1), [v, v, v, 1.0]);
+        apply_legacy_brightness_contrast_pivoted(&mut buf, 0.0, 99.5, 128.0 / 255.0);
+        assert_eq!((buf.px[0][0] * 255.0).round(), expected, "level {level}");
+    }
+}
+
+#[test]
+fn legacy_pivoted_brightness_lands_exactly_on_the_pivot_just_below_100() {
+    let v = 64.0 / 255.0;
+    let mut buf = Buffer::filled(crate::Rect::new(0, 0, 1, 1), [v, v, v, 1.0]);
+    apply_legacy_brightness_contrast_pivoted(&mut buf, -10.0, 99.99999, 54.0 / 255.0);
+    assert_eq!((buf.px[0][0] * 255.0).round(), 54.0);
+}
+
+#[test]
+fn legacy_pivoted_negative_contrast_applies_brightness_first() {
+    for (contrast, expected) in [(-50.0, 44.0), (-100.0, 38.0)] {
+        let mut buf = Buffer::filled(crate::Rect::new(0, 0, 1, 1), [0.0, 0.0, 0.0, 1.0]);
+        apply_legacy_brightness_contrast_pivoted(&mut buf, 50.0, contrast, 38.0 / 255.0);
+        assert_eq!(buf.px[0].map(|channel| (channel * 255.0).round()), [expected, expected, expected, 255.0]);
+    }
+}
+
+/// With negative contrast the two legacy curves add brightness at different points (#14346): the
+/// destructive command's mean-pivot curve adds it before contrast, as both curves do for positive
+/// contrast, while the fixed-pivot curve of adjustment layers and smart filters adds it after
+/// contrast, so documents saved with them render as before.
+#[test]
+fn legacy_brightness_meets_negative_contrast_in_each_curves_order() {
+    let (brightness, input, pivot) = (40.0f32, 60.0f32, LEGACY_PIVOT * 255.0);
+    let level = |buf: Buffer| (buf.px[0][0] * 255.0).round();
+    let gray = || Buffer::filled(crate::Rect::new(0, 0, 1, 1), [input / 255.0, input / 255.0, input / 255.0, 1.0]);
+    for contrast in [-60.0f32, -30.0, 30.0, 60.0] {
+        let gain = if contrast >= 0.0 { 1.0 / (1.0 - contrast / 100.0) } else { 1.0 + contrast / 100.0 };
+        let before = ((input + brightness - pivot) * gain + pivot).round();
+        let after = ((input - pivot) * gain + pivot + brightness).round();
+        assert_ne!(before, after, "contrast {contrast} tells the orders apart");
+        let mut pivoted = gray();
+        apply_legacy_brightness_contrast_pivoted(&mut pivoted, brightness, contrast, LEGACY_PIVOT);
+        assert_eq!(level(pivoted), before, "mean-pivot curve, contrast {contrast}");
+        let mut fixed = gray();
+        apply_depth(&Adjustment::BrightnessContrast { brightness, contrast, legacy: true }, &mut fixed, Transfer::Srgb, None);
+        assert_eq!(level(fixed), if contrast < 0.0 { after } else { before }, "fixed-pivot curve, contrast {contrast}");
+    }
 }
