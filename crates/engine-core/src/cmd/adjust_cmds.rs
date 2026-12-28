@@ -751,6 +751,16 @@ pub const BRIGHTNESS_CONTRAST_UNAVAILABLE: &str = "The command \"Brightness/Cont
 /// The reference application's alert for Brightness/Contrast on an empty pixel layer.
 pub const BRIGHTNESS_CONTRAST_EMPTY: &str = "Could not complete the Brightness/Contrast command because the active layer is empty.";
 
+/// The pivot (0..1) Brightness/Contrast called with `p` scales contrast about, measured on the
+/// active document's full-size pixels as the command measures it, its target filled in from the
+/// Channels panel as `execute` does: `None` where the command keeps the fixed pivot. A live preview
+/// measures it once per source, target and selection and gives it to the command it runs on a
+/// downscaled proxy ([`Session::set_preview_legacy_contrast_pivot`], #14346).
+pub fn legacy_contrast_pivot_at_full_size(s: &Session, p: &Value) -> Option<f32> {
+    let p = crate::channel_cmds::inject_target(s, BRIGHTNESS_CONTRAST_ID, p.clone());
+    super::adjust_params::legacy_contrast_pivot_at_full_size(s, &p)
+}
+
 /// Brightness/Contrast's precondition with no params: the Channels panel's target, as
 /// [`brightness_contrast_enabled_with`] checks it, else [`has_adjustable`].
 pub(crate) fn brightness_contrast_enabled(s: &Session) -> std::result::Result<(), String> {
@@ -1277,6 +1287,9 @@ pub(crate) fn adjust_as_filter(
     } else {
         let mode = surf.format().mode;
         let Ok(adj) = crate::adjust_params::from_params(kind, p, None, mode).map(crate::adjust_params::image_adjustment) else { return Ok(None) };
+        // Legacy Brightness/Contrast keeps its fixed pivot here, like an adjustment layer, so saved
+        // documents do not re-render differently. The mean luma pivot of #14346 applies to the
+        // destructive command only.
         if crate::pixels::adjust_surface_with_profile(&mut out, &adj, None, mode, icc).is_err() {
             return Ok(None);
         }
@@ -1572,24 +1585,42 @@ fn stats_pixels(doc: &Document, layer: Option<u64>, use_selection: bool) -> Resu
     Ok((px, mask))
 }
 
+/// The only document format Color Intensity and Neutralize were measured on (#25759, #25762).
+fn is_eight_bit_rgb(doc: &Document) -> bool {
+    doc.mode == photocraft_color::ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8
+}
+
 fn match_color(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "image.adjustments.matchColor";
-    let o = MatchColor {
+    // The reference application was measured on the composite pixels of an 8-bit RGB document only
+    // (#25762, #25759). Other formats, and a colour-component target (explicit or from the Channels
+    // panel), keep the Lab path.
+    let eight_bit_rgb = crate::channel_cmds::target_of(p) == crate::channel_cmds::Target::Pixels
+        && matches!(crate::color_channels::target(s, p), Ok(None))
+        && s.active().is_some_and(|d| is_eight_bit_rgb(&d.doc));
+    let mut o = MatchColor {
         luminance: num(p, "luminance", 100.0).clamp(1.0, 200.0),
         intensity: num(p, "intensity", 100.0).clamp(1.0, 200.0),
         fade: num(p, "fade", 0.0).clamp(0.0, 100.0),
         neutralize: p.get("neutralize").and_then(Value::as_bool).unwrap_or(false),
+        eight_bit_rgb,
     };
+    let mut source_sel = false;
+    let mut source_eight_bit_rgb = true;
     let source = match p.get("source").and_then(Value::as_i64) {
         Some(i) if i >= 0 => {
             let d = s.documents().get(i as usize).ok_or_else(|| bad(CMD, format!("no document {i}")))?;
             let layer = p.get("sourceLayer").and_then(Value::as_u64);
             let (px, mask) = stats_pixels(&d.doc, layer, p.get("useSelectionInSource").and_then(Value::as_bool).unwrap_or(false))?;
-            let stats = tone::match_stats(&px, mask.as_deref()).ok_or_else(|| bad(CMD, "the source has no opaque pixels"))?;
+            source_sel = mask.is_some();
+            source_eight_bit_rgb = is_eight_bit_rgb(&d.doc);
+            let stats = tone::lab_stats(&px, mask.as_deref()).ok_or_else(|| bad(CMD, "the source has no opaque pixels"))?;
             Some((stats, d.doc.depth == photocraft_color::SampleType::U8))
         }
         _ => None,
     };
+    // Nor was a source of another depth or colour mode measured with Color Intensity or Neutralize.
+    o.eight_bit_rgb &= source_eight_bit_rgb;
     // The opponent-space transfer is measured on 8-bit documents only (#25763); 16- and 32-bit
     // sources or targets keep the Lab transfer.
     let target_8bit = s.active().is_some_and(|d| d.doc.depth == photocraft_color::SampleType::U8);
@@ -1601,24 +1632,19 @@ fn match_color(s: &mut Session, p: &Value) -> Result<Value> {
     // Ignore Selection when Applying Adjustment (#25767): the whole layer changes, as with no
     // selection; the statistics above still follow Use Selection in Target.
     let in_selection = !p.get("ignoreSelection").and_then(Value::as_bool).unwrap_or(false);
+    // Color Intensity was also measured without a selection only; everything else keeps the plain
+    // Lab multiply. The target selection counts only where it is used: it limits which pixels
+    // change (unless ignored) or it supplies the target statistics.
+    let target_selected = sel.is_some() && (in_selection || target_sel);
+    let transfer = if o.eight_bit_rgb && !target_selected && !source_sel { tone::match_color } else { tone::match_color_unmeasured };
     rgba_edit_in(s, "Match Color", p, in_selection, move |px, r| {
         let mask: Option<Vec<f32>> = sel.as_ref().filter(|_| target_sel).map(|sel| photocraft_algo::selection::mask_from_surface(Some(sel), r));
+        let Some(target) = tone::lab_stats(px, mask.as_deref()) else {
+            return;
+        };
         match &source {
-            Some((source, source_8bit)) if *source_8bit && target_8bit => {
-                if let Some(target) = tone::match_stats(px, mask.as_deref()) {
-                    tone::match_color_to_source(px, &target, source, &o);
-                }
-            }
-            Some((source, _)) => {
-                if let Some(target) = tone::lab_stats(px, mask.as_deref()) {
-                    tone::match_color(px, &target, Some(&source.lab), &o);
-                }
-            }
-            None => {
-                if let Some(target) = tone::lab_stats(px, mask.as_deref()) {
-                    tone::match_color(px, &target, None, &o);
-                }
-            }
+            Some((source, true)) if target_8bit && o.source_transfer_measured() => tone::match_color_to_source(px, &target, source, &o),
+            _ => transfer(px, &target, source.as_ref().map(|(stats, _)| stats), &o),
         }
     })
 }
