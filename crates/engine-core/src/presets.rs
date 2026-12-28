@@ -36,6 +36,8 @@ mod curves_preset_file_tests;
 #[path = "presets_pattern_selection_persist_tests.rs"]
 mod pattern_selection_persist_tests;
 #[cfg(test)]
+mod styles_history_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
@@ -149,8 +151,13 @@ pub struct PresetState {
     pub tool_presets: Vec<tools::ToolPreset>,
     /// Tool Presets › Sort by Tool is on: the list is in tool order, and new presets go to their sorted place.
     pub tool_presets_sorted: bool,
-    /// Tool Presets › Save Tool Presets…: the files saved there, oldest first; the panel menu lists them by name.
+    /// The sets `tool.presets.save` wrote outside the tool presets folder, oldest first; the panel menu lists them by
+    /// name while their file exists. A set saved into the folder is listed from there and is not kept here.
     pub tool_preset_sets: Vec<String>,
+    /// The user's tool presets folder, whose set files the panel menu lists too. The desktop app sets it at start; it
+    /// is not saved. `None` (headless, web) reads no folder; a set saved elsewhere is still dropped from the list once
+    /// its file is gone, except on the web.
+    pub tool_presets_folder: Option<std::path::PathBuf>,
     /// File › New: named snapshots, separate from the name of the document being created.
     pub documents: Vec<crate::document_preset_cmds::DocumentPreset>,
     /// File › New › Recent: the settings of documents recently created there, newest first.
@@ -188,6 +195,7 @@ impl Default for PresetState {
             tool_presets: tools::builtin(),
             tool_presets_sorted: false,
             tool_preset_sets: Vec::new(),
+            tool_presets_folder: None,
             documents: Vec::new(),
             recent_documents: Vec::new(),
             export_presets: Vec::new(),
@@ -302,7 +310,7 @@ impl PresetState {
             shapes: keep(&self.shapes, builtin.map(|b| &b.shapes)),
             pattern_groups: keep(&self.pattern_groups, builtin.map(|b| &b.pattern_groups)),
             pattern: self.pattern.clone(),
-            tool_presets: keep(&self.tool_presets, builtin.map(|b| &b.tool_presets)).map(|t| json!(t)),
+            tool_presets: keep(&self.tool_presets, builtin.map(|b| &b.tool_presets)).map(|t| json!(tools::to_saved(&t))),
             tool_presets_sorted: Some(self.tool_presets_sorted),
             tool_preset_sets: Some(self.tool_preset_sets.clone()),
             documents: Some(json!(self.documents)),
@@ -579,6 +587,25 @@ pub(crate) fn find_loc<T: Named>(groups: &[Group<T>], name: &str, group: Option<
     None
 }
 
+/// Resolve an exact row path, retaining the legacy name/group lookup when absent.
+pub(crate) fn find_param_loc<T: Named>(groups: &[Group<T>], name: &str, p: &Value) -> Option<Loc> {
+    let Some(path) = p.get("presetPath") else {
+        return find_loc(groups, name, str_param(p, "group"));
+    };
+    let parts: Vec<&str> = path.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [item] if *item == name => groups.iter().enumerate().find_map(|(gi, g)| g.items.iter().position(|i| i.name() == name).map(|ii| Loc::Top(gi, ii))),
+        [parent, subgroup, item] if *item == name => groups.iter().enumerate().filter(|(_, g)| g.name == *parent).find_map(|(gi, g)| {
+            g.subgroups
+                .iter()
+                .enumerate()
+                .filter(|(_, sub)| sub.name == *subgroup)
+                .find_map(|(si, sub)| sub.items.iter().position(|i| i.name() == name).map(|ii| Loc::Sub(gi, si, ii)))
+        }),
+        _ => None,
+    }
+}
+
 /// The preset named `name` in `groups` or their subgroups, optionally within `group`.
 pub(crate) fn find_item<'a, T: Named>(groups: &'a [Group<T>], name: &str, group: Option<&str>) -> Option<&'a T> {
     find_loc(groups, name, group).map(|loc| loc.item(groups))
@@ -622,6 +649,16 @@ pub(crate) fn unique_name<T: Named>(groups: &[Group<T>], base: &str) -> String {
     unique_name_by(base, |n| find_loc(groups, n, None).is_some())
 }
 
+/// The name of the [`Group`] that holds a library's presets outside the groups (#32118). No command can name a group so:
+/// [`str_param`] takes an empty name for none.
+pub(crate) const OUTSIDE_GROUPS: &str = "";
+
+/// The groups of a library, and its presets outside them, which stand after the last group wherever they are stored.
+pub fn split_outside<T>(groups: &[Group<T>]) -> (Vec<&Group<T>>, Vec<&T>) {
+    let (outside, named): (Vec<_>, Vec<_>) = groups.iter().partition(|g| g.name == OUTSIDE_GROUPS);
+    (named, outside.into_iter().flat_map(|g| &g.items).collect())
+}
+
 /// Index of `group` (created at the end when missing), or the first group (created as
 /// "Presets" when there is none).
 pub(crate) fn group_index<T>(groups: &mut Vec<Group<T>>, group: Option<&str>) -> usize {
@@ -642,12 +679,11 @@ pub(crate) fn group_index<T>(groups: &mut Vec<Group<T>>, group: Option<&str>) ->
 /// Generic group/item edits shared by every preset kind: `rename`, `delete`, `move`,
 /// `newGroup`, `renameGroup`, `deleteGroup`.
 pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p: &Value, cmd: &str) -> Result<Value> {
-    let group = str_param(p, "group");
     match action {
         "rename" => {
             let name = req_str(p, "preset", cmd)?;
             let to = req_str(p, "name", cmd)?.to_string();
-            let loc = find_loc(groups, name, group).ok_or_else(|| bad(cmd, format!("no preset \"{name}\"")))?;
+            let loc = find_param_loc(groups, name, p).ok_or_else(|| bad(cmd, format!("no preset \"{name}\"")))?;
             if name != to && find_loc(groups, &to, None).is_some() {
                 return Err(bad(cmd, format!("a preset named \"{to}\" already exists")));
             }
@@ -660,14 +696,14 @@ pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p:
                 _ => vec![req_str(p, "preset", cmd)?.to_string()],
             };
             // All or nothing: a missing name deletes none of the others.
-            if let Some(name) = names.iter().find(|n| find_loc(groups, n, group).is_none()) {
+            if let Some(name) = names.iter().find(|n| find_param_loc(groups, n, p).is_none()) {
                 return Err(bad(cmd, format!("no preset \"{name}\"")));
             }
             let mut names = names;
             names.sort();
             names.dedup();
             for name in &names {
-                if let Some(loc) = find_loc(groups, name, group) {
+                if let Some(loc) = find_param_loc(groups, name, p) {
                     loc.take(groups);
                 }
             }
@@ -688,7 +724,7 @@ pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p:
                 }
                 Loc::Top(gi, ii)
             } else {
-                find_loc(groups, name, group).ok_or_else(|| bad(cmd, format!("no preset \"{name}\"")))?
+                find_param_loc(groups, name, p).ok_or_else(|| bad(cmd, format!("no preset \"{name}\"")))?
             };
             // The destination is a top group, a subgroup (named by `to` alone when no top group bears the name,
             // or by `parent` + `to`), or a new top group the missing-group fallback creates. Resolve it before
@@ -712,6 +748,12 @@ pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p:
             } else {
                 Dest::NewTop
             };
+            if cmd == "gradient.presets.edit" && matches!(loc, Loc::Sub(..)) && matches!(dest, Dest::Top(_) | Dest::NewTop) {
+                let collision = groups.iter().any(|group| group.items.iter().any(|item| item.name() == name));
+                if collision {
+                    return Err(bad(cmd, format!("a top-level gradient named \"{name}\" already exists")));
+                }
+            }
             let item = loc.take(groups);
             let at = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
             let items = match dest {
@@ -770,7 +812,7 @@ pub(crate) fn edit_groups<T: Named>(groups: &mut Vec<Group<T>>, action: &str, p:
 }
 
 /// Params doc for the generic group commands.
-pub(crate) const GROUP_EDIT_PARAMS: &str = r##"{"action":"rename|delete|move|newGroup|renameGroup|deleteGroup","preset":name|[names] (rename/delete/move),"group":name? (narrows the lookup; the group for renameGroup/deleteGroup),"parent":name? (the top group holding a subgroup destination/target: move/renameGroup/deleteGroup),"name":str (rename: new name; newGroup/renameGroup: group name),"to":group (move),"position":n? (move source, zero-based, requires group and matching preset),"index":n? (move destination, zero-based after removing the source)}"##;
+pub(crate) const GROUP_EDIT_PARAMS: &str = r##"{"action":"rename|delete|move|newGroup|renameGroup|deleteGroup","preset":name|[names] (rename/delete/move),"presetPath":[names]? (exact row path),"group":name? (narrows the lookup; the group for renameGroup/deleteGroup),"parent":name? (the top group holding a subgroup destination/target: move/renameGroup/deleteGroup),"name":str (rename: new name; newGroup/renameGroup: group name),"to":group (move),"position":n? (move source, zero-based, requires group and matching preset),"index":n? (move destination, zero-based after removing the source)}"##;
 
 /// Every preset-panel command.
 pub fn specs() -> Vec<CommandSpec> {
