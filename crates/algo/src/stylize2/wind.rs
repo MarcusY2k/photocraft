@@ -10,6 +10,16 @@ use photocraft_geom::Rect;
 
 const MAX_ROW: usize = 1_048_576;
 
+pub(super) fn carry(px: &mut [f32], source: &[f32], weight: f32) {
+    if weight == 1.0 {
+        px.copy_from_slice(source);
+    } else {
+        for (v, s) in px.iter_mut().zip(source) {
+            *v += (*s - *v) * weight;
+        }
+    }
+}
+
 /// How strongly a streak starts at a pixel of luma `source` whose downwind neighbour has luma
 /// `next`: only where the picture gets darker downwind (#32455).
 ///
@@ -55,7 +65,12 @@ pub(super) fn streak_len(method: WindMethod, s: i32, y: i32, drop: f32, lmax: i3
             // Nearest whole pixel, so the longest sampled streak reaches the full `lmax`.
             Some((full * contrast).round().clamp(1.0, lmax as f32))
         }
-        WindMethod::Blast => Some((hash01(s, y, 44, seed).powi(2) * lmax as f32).max(1.0)),
+        // Blast reaches about 50–75% of rows with an edge (#32457). Use five equal bins
+        // for 10..50 pixels and three for no streak. The relative frequencies are unknown.
+        WindMethod::Blast => match (hash01(s, y, 44, seed) * 8.0) as u32 {
+            steps @ 1..=5 => Some((steps * 10) as f32),
+            _ => None,
+        },
         WindMethod::Stagger => None,
     }
 }
@@ -75,7 +90,7 @@ pub(super) fn streak_weight(method: WindMethod, s: i32, y: i32, k: i32, len: f32
             let max_k = (len.floor() as i32).max(1);
             edge * wind_fade(s, y, k, max_k, w0, seed)
         }
-        WindMethod::Blast => edge * (1.0 - k as f32 / (len + 1.0)),
+        WindMethod::Blast => edge,
         WindMethod::Stagger => 0.0,
     }
 }
@@ -93,6 +108,10 @@ pub(super) fn streaks(src: &Image, out: Rect, ctx: &Ctx, method: WindMethod, fro
     let d = if from_right { -1 } else { 1 };
     // Include the upstream halo. Each source is compared with its downwind neighbour.
     let start = if from_right { out.x1.checked_add(lmax - 1)? } else { out.x0.checked_sub(lmax)? };
+    // A halo ending at the exclusive coordinate limit needs the bounded direct scan.
+    if start == i32::MAX {
+        return None;
+    }
     // The last pixel of `out` has nothing downwind of it to streak into.
     let sources = w.checked_add(lmax as usize)? - 1;
     // Per target: how much its best streak brightens it, that streak's weight, and its distance.
@@ -151,9 +170,7 @@ pub(super) fn streaks(src: &Image, out: Rect, ctx: &Ctx, method: WindMethod, fro
                 read_px(src, sx, y, &mut tmp[..n]);
                 let px = res.get_mut(row + x * n..row + (x + 1) * n)?;
                 // Alpha streaks too: transparent pixels take part with their stored colour.
-                for (v, s) in px.iter_mut().zip(&tmp) {
-                    *v += (*s - *v) * weight;
-                }
+                carry(px, &tmp[..n], weight);
             }
         }
     }

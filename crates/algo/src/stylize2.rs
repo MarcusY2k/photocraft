@@ -447,7 +447,7 @@ pub(crate) fn trace_contour(src: &Image, out: Rect, ctx: &Ctx, level: f32, upper
 pub(crate) fn wind_reach(method: WindMethod) -> f32 {
     match method {
         WindMethod::Wind => 41.0,
-        WindMethod::Blast => 40.0,
+        WindMethod::Blast => 50.0,
         WindMethod::Stagger => 0.0,
     }
 }
@@ -480,10 +480,8 @@ fn wind_direct(src: &Image, out: Rect, ctx: &Ctx, method: WindMethod, from_right
         let mut best = (0.0f32, 0.0f32, x);
         let target = lum(x, y, &mut tmp);
         for k in 1..=lmax {
-            // Sources past the coordinate range do not exist, and neither do any further upwind.
-            let Some(s) = x.checked_sub(d * k) else {
-                break;
-            };
+            // No half-open image contains i32::MAX. Farther sources are out of range too.
+            let Some(s) = x.checked_sub(d * k).filter(|&s| s != i32::MAX) else { break };
             let bright = lum(s, y, &mut tmp);
             let next_luma = lum(s + d, y, &mut tmp2);
             let edge = wind::edge_strength(ctx.mode, method, bright, next_luma);
@@ -504,9 +502,7 @@ fn wind_direct(src: &Image, out: Rect, ctx: &Ctx, method: WindMethod, from_right
         }
         if best.0 > 0.0 {
             read_px(src, best.2, y, &mut tmp[..n]);
-            for c in 0..n {
-                px[c] += (tmp[c] - px[c]) * best.1;
-            }
+            wind::carry(px, &tmp[..n], best.1);
         }
     }
     res
