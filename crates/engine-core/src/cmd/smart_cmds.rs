@@ -714,7 +714,8 @@ pub(crate) use filters::{add_smart_filter, add_smart_filter_in, admit_transfer, 
 use filters::{blending_options, delete_filter, edit_filters, move_filter, set_filter_params, set_filter_visible, smart, transfer_filters};
 pub use placing::detach_psd;
 pub(crate) use placing::{
-    affine_homography, empty_layer_to_smart, pixel_transform_and_box, placement_box, redraw_moved, set_placement, shift_smart, transform_placement,
+    affine_homography, drop_converted_layer_variables, empty_layer_to_smart, pixel_transform_and_box, placement_box, redraw_moved, set_placement, shift_smart,
+    transform_placement,
 };
 use placing::{convert, reset_transform, shift_layer, via_copy};
 pub use placing::{layer_has_smart_content, layer_to_smart, layers_to_smart, pixel_placement, placed_box, placed_box_with_placement, placement};
@@ -728,9 +729,9 @@ pub use rendering::{
     apply_smart_filters, object_bounds, purge_stack_cache, refresh, refresh_layer, render, render_below_filter, stack_cache_bytes, stack_image,
     with_source_context,
 };
+pub(crate) use rendering::{drawn_frame, render_with_warnings, source_box};
 use rendering::{refresh_link_or_fail, refresh_or_fail};
 pub(crate) use rendering::{refresh_modified, require_refresh};
-pub(crate) use rendering::{render_with_warnings, source_box};
 pub(crate) use source::authorize_source;
 use source::authorized_source_bytes;
 #[cfg(test)]
@@ -1036,6 +1037,8 @@ mod convert_generative_shift_tests;
 mod convert_opacity_tests;
 #[cfg(test)]
 mod convert_to_linked_copies_tests;
+#[cfg(test)]
+mod default_filter_mask_tests;
 #[cfg(test)]
 mod document_wide_enabled_tests;
 #[cfg(test)]

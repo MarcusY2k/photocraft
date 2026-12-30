@@ -537,16 +537,17 @@ fn doc_knot(app: &PhotocraftApp, r: PathRef, knot: KnotRef) -> Option<photocraft
 }
 
 /// The ⇧ Convert Point lock (#12739): the point `p` of `knot` on `r` moved onto a 45° step about
-/// the anchor; `step` is the rule of the gesture measured — a handle-END drag takes the nearest
+/// the anchor, which stands `shift` from where the document has it (Space moved it during the drag); `step` is the rule of the gesture measured — a handle-END drag takes the nearest
 /// band ([`crate::stroke_constraint::handle_step_nearest_band`], whose (+60,+25) gives
 /// (+60,+60)), a drag from the ANCHOR the step keeping the x component
 /// ([`crate::stroke_constraint::handle_step_keep_x`], whose (+60,+25) gives (+60,0)). `None` when
 /// the helper declines the lock (the unmeasured vertical band, a zero or non-finite offset) and
 /// when the path, subpath or anchor is gone.
-fn shift_lock(app: &PhotocraftApp, r: PathRef, knot: KnotRef, p: Point, step: fn(f64, f64) -> Option<[f64; 2]>) -> Option<Point> {
+fn shift_lock(app: &PhotocraftApp, r: PathRef, knot: KnotRef, shift: Vec2, p: Point, step: fn(f64, f64) -> Option<[f64; 2]>) -> Option<Point> {
     let anchor = doc_knot(app, r, knot)?.anchor;
-    let [dx, dy] = step(p.x - anchor.x, p.y - anchor.y)?;
-    Some(Point::new(anchor.x + dx, anchor.y + dy))
+    let (ax, ay) = (anchor.x + shift.x, anchor.y + shift.y);
+    let [dx, dy] = step(p.x - ax, p.y - ay)?;
+    Some(Point::new(ax + dx, ay + dy))
 }
 
 /// Where the Convert Point tool's ⇧ handle-end drag lands (#12739). The overlay has already
@@ -560,7 +561,7 @@ fn convert_handle_lock(app: &PhotocraftApp, r: PathRef, knot: KnotRef, side: Han
         let from = if matches!(side, HandleSide::In) { k.in_ctrl } else { k.out_ctrl };
         Some(Point::new(from.x + by.x, from.y + by.y))
     });
-    raw.and_then(|raw| shift_lock(app, r, knot, raw, crate::stroke_constraint::handle_step_nearest_band)).unwrap_or(turned)
+    raw.and_then(|raw| shift_lock(app, r, knot, Vec2::ZERO, raw, crate::stroke_constraint::handle_step_nearest_band)).unwrap_or(turned)
 }
 
 /// How the pass that ends an edit left the pointer, for the Convert Point ⇧ lock (#12739).
@@ -626,7 +627,7 @@ fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], too
                 // default "Drag Anchor Points", as in Photoshop (#13205).
                 params["stepName"] = json!("Drag Anchor Point");
             } else if !dragged && tool == Tool::DirectSelection {
-                nudge(app, r, tool, anchors, params);
+                nudge(app, r, tool, &ids(anchors), params);
                 return;
             }
             command_ask(app, r, tool, "path.moveAnchors", params);
@@ -665,10 +666,14 @@ fn change_path(app: &mut PhotocraftApp, change: &PathEdit, refs: &[PathRef], too
         PathEdit::BendSegment { segment, t, by, .. } if moved(by.x, by.y) => {
             command_ask(app, r, tool, "path.bendSegment", json!({"subpath": segment.subpath, "knot": segment.knot, "t": t, "move": [by.x, by.y]}));
         }
-        PathEdit::Convert { knot, out, .. } => {
+        PathEdit::Convert { knot, by, out, .. } => {
             let mut params = json!({"subpath": knot.subpath, "knot": knot.knot});
+            // Space held during the drag: the anchor moved with its handles, and `out` already includes that move.
+            if moved(by.x, by.y) {
+                params["move"] = json!([by.x, by.y]);
+            }
             if let Some(out) = out {
-                let out = if lock { shift_lock(app, r, *knot, *out, crate::stroke_constraint::handle_step_keep_x).unwrap_or(*out) } else { *out };
+                let out = if lock { shift_lock(app, r, *knot, *by, *out, crate::stroke_constraint::handle_step_keep_x).unwrap_or(*out) } else { *out };
                 params["out"] = json!([out.x, out.y]);
             }
             // ⌥ held at the press on a corner: only the out handle is pulled out, as the preview shows it (#12740).
@@ -832,14 +837,14 @@ fn command_ask_selecting(app: &mut PhotocraftApp, r: PathRef, tool: Tool, id: &'
 /// Direct Selection's arrow-key nudge of `anchors` (#13204): a "Nudge Path" step, and a run of
 /// nudges of the same anchors is that one step, as the Move tool's nudges are (`nudge_bundle`).
 /// A pause, another anchor selection or any other edit in between starts a new step.
-fn nudge(app: &mut PhotocraftApp, r: PathRef, tool: Tool, anchors: &[KnotRef], mut params: Value) {
+fn nudge(app: &mut PhotocraftApp, r: PathRef, tool: Tool, anchors: &[[usize; 2]], mut params: Value) {
     params["stepName"] = json!("Nudge Path");
     let (Some(pause), Some(st)) = (crate::nudge_bundle::pause(app), app.session.active()) else {
         app.nudge_bundle.reset();
         command_ask(app, r, tool, "path.moveAnchors", params);
         return;
     };
-    let what = format!("anchors:{r:?}:{:?}", ids(anchors));
+    let what = format!("anchors:{r:?}:{anchors:?}");
     let run = app.nudge_bundle.join(&what, Seen::of(st), pause);
     params["coalesce"] = json!(format!("nudge:{run}"));
     let done = command_ask(app, r, tool, "path.moveAnchors", params).is_some();
@@ -847,6 +852,63 @@ fn nudge(app: &mut PhotocraftApp, r: PathRef, tool: Tool, anchors: &[KnotRef], m
         Some(st) => app.nudge_bundle.record(run, &what, Seen::of(st)),
         None => app.nudge_bundle.reset(),
     }
+}
+
+/// Whether ⌘/Ctrl held over a component of the path with no button down lent Path Selection to Direct Selection in the
+/// pane under the pointer (`VectorTools::hover_lent`). The overlay then showed no parts, so the anchor that had the
+/// keyboard focus lost it, and the keys it took (⌘A, ⌘ arrows) would fall to the app's own.
+fn hover_lent(app: &PhotocraftApp) -> bool {
+    app.ui.tool == Tool::DirectSelection && app.canvas_tools.vector.hover_lent.is_some()
+}
+
+/// ⌘A under [`hover_lent`], as the overlay's: every anchor of the path the selected anchors are on is selected, and the
+/// canvas's pixels are not. `false` with no anchor selected on an editable path, or when the lend does not hold.
+pub(crate) fn lent_select_all(app: &mut PhotocraftApp) -> bool {
+    if !hover_lent(app) {
+        return false;
+    }
+    let Some((_, path, _)) = crate::path_components::selected(app) else { return false };
+    let anchors: Vec<[usize; 2]> = path.subpaths.iter().enumerate().flat_map(|(s, sub)| (0..sub.knots.len()).map(move |k| [s, k])).collect();
+    if app.ui.direct_selection.anchors != anchors {
+        app.nudge_bundle.reset();
+    }
+    let ds = &mut app.ui.direct_selection;
+    if let Some(shown) = &mut ds.shown {
+        for [subpath, _] in &anchors {
+            if !shown.contains(subpath) {
+                shown.push(*subpath);
+            }
+        }
+    }
+    ds.anchors = anchors;
+    ds.segment = None;
+    true
+}
+
+/// A ⌘ arrow reaching Path Selection's pass while Direct Selection is the tool, so with no press running (that pass is
+/// the lent hover, [`hover_lent`]; the tool host holds the tools' state then, so the flag is not readable). As the
+/// overlay's: the selected anchors move 1 document unit along the arrow as the lending canvas shows it, one "Nudge
+/// Path" step for a run of them. `direction` is the arrow's direction in document space (its screen vector taken
+/// through that canvas's view, so a rotated, flipped or stretched view is followed), of any length: it is normalized
+/// and not rounded. `now` is the egui time of the press. `false` with no anchor selected on an editable path, with a
+/// zero or non-finite `direction`, with ⇧ or ⌥ held (they were not lent) or during a transform or text edit.
+pub(crate) fn lent_nudge(app: &mut PhotocraftApp, direction: [f64; 2], mods: Mods, now: f64) -> bool {
+    if app.ui.tool != Tool::DirectSelection || app.ui.transform.is_some() || app.ui.text_edit.is_some() || !mods.cmd || mods.shift || mods.alt || mods.ctrl {
+        return false;
+    }
+    let length = direction[0].hypot(direction[1]);
+    if !length.is_finite() || length <= 0.0 {
+        return false;
+    }
+    let by = direction.map(|v| v / length);
+    if by.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let Some((r, _, _)) = crate::path_components::selected(app) else { return false };
+    app.nudge_bundle.now = now;
+    let anchors = app.ui.direct_selection.anchors.clone();
+    nudge(app, r, Tool::DirectSelection, &anchors, json!({"anchors": anchors, "move": by}));
+    true
 }
 
 /// Runs `id` on `r`. The selection stays off the live UI while its own command runs (`sync_views`

@@ -1,17 +1,24 @@
 //! #13932: a tab-separated file imports without a `delimiter` parameter.
 
 use super::*;
+use photocraft_doc::TextLayer;
 
 /// A document with two text variables, `Title` and `Badge`.
 fn session_with_variables() -> Session {
     let mut s = crate::session();
     s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
-    let layer = s.active().unwrap().doc.layers[0].id;
+    let [title, badge] = ["title", "badge"].map(|name| Layer::new(name, LayerContent::Text(TextLayer { text: "Old".into(), ..Default::default() })));
+    let (title_id, badge_id) = (title.id, badge.id);
+    s.edit("setup", |doc, _| {
+        doc.layers.extend([title, badge]);
+        Ok(())
+    })
+    .unwrap();
     s.execute(
         "image.variables.define",
         json!({"defs": [
-            {"name": "Title", "layer": layer.0, "type": "textReplacement"},
-            {"name": "Badge", "layer": layer.0, "type": "textReplacement"},
+            {"name": "Title", "layer": title_id.0, "type": "textReplacement"},
+            {"name": "Badge", "layer": badge_id.0, "type": "textReplacement"},
         ]}),
     )
     .unwrap();
@@ -80,4 +87,14 @@ fn quoting_rules_apply_in_tab_separated_files() {
     let mut s = session_with_variables();
     import_data_sets_text(&mut s, "Title\tBadge\n\"a\tb \"\"q\"\"\"\tNew\n", &json!({})).unwrap();
     assert_eq!(sets(&s)[0].1.as_deref(), Some("a\tb \"q\""));
+}
+
+#[test]
+fn tab_inside_a_quoted_header_cell_is_not_a_delimiter() {
+    let mut s = session_with_variables();
+    // Read with commas, the header names `Title\tA` and `Badge`; the first is no variable. Read with
+    // tabs it would be one cell, and the refusal would be another.
+    let e = import_data_sets_text(&mut s, "\"Title\tA\",Badge\nAlpha,New\n", &json!({})).unwrap_err().to_string();
+    assert_eq!(e, format!("{DATA_SET_PARSE_FAILED} {}", ImportProblem::UnknownName("Title\tA".into())));
+    assert!(s.active().unwrap().doc.variables.data_sets.is_empty());
 }

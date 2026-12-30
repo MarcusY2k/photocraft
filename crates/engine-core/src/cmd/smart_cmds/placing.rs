@@ -5,7 +5,8 @@ use super::{
     SmartObject, SmartSource, Surface, Value, encode_source, json, layer_param, other, source_box, translate_surface,
 };
 use photocraft_algo::transform::Interp;
-use photocraft_doc::Fill;
+use photocraft_doc::{Fill, VarKind};
+use std::collections::HashSet;
 
 /// Rounds float noise off a composed transform (scale 0.1 then 10 should be exactly 1), so
 /// repeated transforms land back on exact, lossless placements.
@@ -115,12 +116,22 @@ pub(crate) fn transform_placement(sm: &mut SmartObject, a: &Affine) {
 
 /// Draws the smart objects in the trees of the just moved layers `ids` anew where General › Image Interpolation
 /// (`preference`) is no longer the method they were drawn with (#28338). While it is the same, a whole-pixel move keeps
-/// the pixels. So do an object with a method of its own, and one that can't be re-rendered. Says whether it drew any.
+/// the pixels; so it does for an object drawn with plain Bicubic or with no method on record, while the preference is
+/// any bicubic (#28339). So do an object with a method of its own, one that can't be re-rendered, and one that Lock All (its own or a
+/// group's) keeps as it is. A linked file that has another size than the object was measured at stays out of date after
+/// the move, for Link Watch to centre the object. Says whether it drew any.
 pub(crate) fn redraw_moved(doc: &mut Document, ids: &[LayerId], preference: Interp) -> bool {
     let mut stale = Vec::new();
     let mut pending: Vec<&Layer> = ids.iter().filter_map(|id| doc.layer(*id)).collect();
     while let Some(l) = pending.pop() {
-        if matches!(&l.content, LayerContent::Smart(sm) if sm.interpolation.is_none() && sm.sampling() != preference) {
+        // An object with no method on record (one from another application's file), or with plain Bicubic on record (the
+        // method `edit.transform` stored for every transform before the variants, #28338), counts as Bicubic whichever bicubic
+        // the preference names: its first move keeps the pixels it has.
+        let differs = |sm: &SmartObject| match sm.drawn_interpolation.unwrap_or(Interp::Bicubic) {
+            Interp::Bicubic => preference.without_variants() != Interp::Bicubic,
+            drawn => drawn != preference,
+        };
+        if matches!(&l.content, LayerContent::Smart(sm) if sm.interpolation.is_none() && differs(sm)) && !doc.effective_locks(l.id).all {
             stale.push(l.id);
         }
         pending.extend(l.children().into_iter().flatten());
@@ -128,6 +139,11 @@ pub(crate) fn redraw_moved(doc: &mut Document, ids: &[LayerId], preference: Inte
     let mut drawn = Vec::new();
     for id in stale {
         let Some(mut l) = doc.layer(id).cloned() else { continue };
+        // The move shifted its masks along. The new method can draw it in another box, which they move onto too; the
+        // copy that holds them is kept only when the object is drawn.
+        if crate::transform_cmds::follow_redraw(doc, &mut l, preference).is_err() {
+            continue;
+        }
         if let LayerContent::Smart(sm) = &mut l.content {
             sm.drawn_interpolation = Some(preference);
         }
@@ -143,15 +159,26 @@ pub(crate) fn redraw_moved(doc: &mut Document, ids: &[LayerId], preference: Inte
         return false;
     }
     // A linked file's read is recorded once for all the layers that show it: while one of them keeps its pixels, the
-    // file stays as out of date as it was.
+    // file stays as out of date as it was. So it does while one of them was measured at another size than the file has
+    // now: the move draws the file, but only an update of the link (Link Watch) centres the object on its old middle and
+    // stores the new size, and it acts on a file that is out of date.
     for (_, layers) in crate::link_watch::linked_files(doc) {
         if let Some(&first) = layers.first()
             && layers.iter().all(|&id| drawn.contains(&LayerId(id)))
+            && !layers.iter().any(|&id| resized_source(doc, LayerId(id)))
         {
             crate::link_watch::record_read(doc, LayerId(first));
         }
     }
     true
+}
+
+/// Whether smart object `id` was measured at another size than its source has now. A source that can't be read counts
+/// as resized: nothing is known of what it shows.
+fn resized_source(doc: &Document, id: LayerId) -> bool {
+    let Some(LayerContent::Smart(sm)) = doc.layer(id).map(|l| &l.content) else { return false };
+    let Some(measured) = sm.source_size else { return false };
+    super::rendering::source_frame_size(doc, sm) != Some(measured)
 }
 
 /// Moves a smart object by whole pixels without re-rendering.
@@ -235,11 +262,8 @@ pub(super) fn reset_transform(s: &mut Session, p: &Value) -> Result<Value> {
         // The Warp is part of what the reference takes back, so the re-render below starts from the
         // unwarped contents. How far a painted Smart Filter mask should follow a cleared warp is
         // unmeasured: here it follows the placement, as it does under Free Transform.
-        if let Some(LayerContent::Smart(sm)) = doc.layer_mut(id).map(|l| &mut l.content) {
-            sm.warp = None;
-        }
-        crate::transform_cmds::transform_by_map(doc, id, &rel, None, Interp::Bicubic)?;
-        // Required, not best-effort: `transform_by_map` re-renders too, but falls back to the old
+        crate::transform_cmds::reset_by_map(doc, id, &rel)?;
+        // Required, not best-effort: `reset_by_map` re-renders too, but falls back to the old
         // pixels when that isn't possible. `Session::edit` runs this on a copy, so an `Err` here
         // records no step and leaves the document exactly as it was. The state is unchanged since
         // that render, so the guarded refresh answers from the stack cache rather than placing the
@@ -415,6 +439,12 @@ fn holds_canvas_laid_fill(layers: &[Layer]) -> bool {
 
 fn any_layer(l: &Layer, f: &dyn Fn(&Layer) -> bool) -> bool {
     f(l) || l.children().is_some_and(|c| c.iter().any(|c| any_layer(c, f)))
+}
+
+/// Adds the ids of `l` and of every layer inside it to `out`.
+fn subtree_ids(l: &Layer, out: &mut HashSet<LayerId>) {
+    out.insert(l.id);
+    l.children().into_iter().flatten().for_each(|c| subtree_ids(c, out));
 }
 
 /// Builds the smart-object layer replacing `l` in `doc`: the layer (with its mask, effects and
@@ -670,12 +700,21 @@ pub(super) fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             let mut so = converted_layers(doc, &l.name, children)?;
             so.clipped = clipped;
             let new_id = so.id;
+            // The variables of the layers that move into the contents (the converted layers and the layers inside a
+            // converted group) go, with their data set values (#26715).
+            let mut converted = HashSet::new();
+            for id in &ids {
+                if let Some(l) = doc.layer(*id) {
+                    subtree_ids(l, &mut converted);
+                }
+            }
             // As with Group Layers, place the result in the top selected root's parent. Insert
             // before removal so paths shifting in other parents cannot discard unselected content.
             doc.insert_above(Some(top), so);
             for id in &ids {
                 doc.remove(*id).ok_or(EngineError::NoLayer(*id))?;
             }
+            crate::variables_cmds::drop_variables_where(doc, |d| converted.contains(&d.layer));
             new_id
         };
         *active = Some(new_id);
@@ -702,9 +741,18 @@ pub(crate) fn convert_layer(doc: &mut Document, id: LayerId) -> Result<LayerId> 
     };
     let new_id = so.id;
     doc.insert_above(Some(id), so);
-    doc.remove(id).ok_or(EngineError::NoLayer(id))?;
+    let converted = doc.remove(id).ok_or(EngineError::NoLayer(id))?;
+    drop_converted_layer_variables(doc, &converted);
     retarget_layer_refs(doc, id, new_id, source_opacity);
     Ok(new_id)
+}
+
+/// The converted layer's Visibility variable stays on its smart object. Drop its other variables and all those
+/// of the layers inside it, with their data set values (#26715).
+pub(crate) fn drop_converted_layer_variables(doc: &mut Document, converted: &Layer) {
+    let mut ids = HashSet::new();
+    subtree_ids(converted, &mut ids);
+    crate::variables_cmds::drop_variables_where(doc, |d| ids.contains(&d.layer) && !(d.layer == converted.id && d.kind == VarKind::Visibility));
 }
 
 /// Refuses to nest a smart object whose Edit Contents document is open: saving that document writes back into
@@ -732,8 +780,8 @@ fn comp_saves_higher_opacity(doc: &Document, layer: LayerId, opacity: f32) -> bo
         .any(|comp| comp.states.iter().any(|st| st.layer == layer && st.appearance.as_ref().is_some_and(|a| a.opacity > opacity + 1e-6)))
 }
 
-/// Points comps, variables and slices at the smart object that replaced layer `from`. The
-/// layer's opacity now lives inside the contents (#18463), so a comp's saved opacity is rebased
+/// Points comps, surviving variables and slices at the smart object that replaced layer `from`.
+/// When the layer's opacity moved into the contents (#18463), a comp's saved opacity is rebased
 /// against it: applying the comp keeps the opacity it recorded (as far as 100 % on the smart
 /// object allows) instead of multiplying it in twice.
 pub(super) fn retarget_layer_refs(doc: &mut Document, from: LayerId, to: LayerId, source_opacity: f32) {

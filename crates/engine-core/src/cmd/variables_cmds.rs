@@ -10,7 +10,9 @@ use std::sync::Arc;
 use photocraft_algo::resample::{Resample, resize_surface, translate_surface};
 use photocraft_doc::text::{ParagraphRun, TextRun};
 use photocraft_doc::variables::Value as VarValue;
-use photocraft_doc::{DataSet, DataValue, Document, Layer, LayerContent, LayerId, PixelAlign, PixelMethod, SmartSource, VarKind, VariableDef, Variables};
+use photocraft_doc::{
+    Adjustment, DataSet, DataValue, Document, Fill, Layer, LayerContent, LayerId, PixelAlign, PixelMethod, SmartSource, VarKind, VariableDef, Variables,
+};
 use photocraft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 
@@ -148,12 +150,25 @@ pub(crate) fn bound_layers(doc: &Document) -> HashSet<LayerId> {
 }
 
 /// Drops the variables of the layers in `bound` (from [`bound_layers`]) that the edit removed, and the data set values
-/// that named them, as deleting a layer does in the reference application (#26707). A variable whose layer was
-/// already missing before the edit is not the delete's to drop. The layer deletes call this inside their own edit,
-/// so Undo brings both back.
+/// that named them. This covers deleted layers (#26707) and layers moved into a frame's smart object contents.
+/// A variable whose layer was already missing before the edit is kept. Undo brings back both definitions and values.
 pub(crate) fn drop_unbound(doc: &mut Document, bound: &HashSet<LayerId>) {
-    let (gone, kept): (Vec<VariableDef>, Vec<VariableDef>) =
-        std::mem::take(&mut doc.variables.defs).into_iter().partition(|d| bound.contains(&d.layer) && doc.layer(d.layer).is_none());
+    let removed: HashSet<LayerId> = bound.iter().copied().filter(|&id| doc.layer(id).is_none()).collect();
+    drop_variables_of(doc, &removed);
+}
+
+/// Drops the variables bound to the layers in `layers`, and the data set values that named them. The layer deletes
+/// (through [`drop_unbound`]) and Background from Layer call this inside their own edit, so Undo brings both back.
+pub(crate) fn drop_variables_of(doc: &mut Document, layers: &HashSet<LayerId>) {
+    if !layers.is_empty() {
+        drop_variables_where(doc, |d| layers.contains(&d.layer));
+    }
+}
+
+/// Drops the variables `goes` picks, and the data set values that named them. Smart object conversions call this
+/// inside their own edit.
+pub(crate) fn drop_variables_where(doc: &mut Document, goes: impl Fn(&VariableDef) -> bool) {
+    let (gone, kept): (Vec<VariableDef>, Vec<VariableDef>) = std::mem::take(&mut doc.variables.defs).into_iter().partition(|d| goes(d));
     doc.variables.defs = kept;
     if gone.is_empty() {
         return;
@@ -175,6 +190,43 @@ fn drop_values_of(vars: &mut Variables, mut gone: HashSet<String>) {
     }
 }
 
+/// The Background layer and the types a layer kind has no checkbox for take no such variable; a layer holds one variable
+/// per type (#26715). The kinds this was not measured for (gradient and pattern fills, adjustments other than Levels,
+/// artboards, frames, video layers) still take every type; a filter layer every type but text, which it can't hold.
+fn check_type(doc: &Document, layer: &Layer, kind: &VarKind, defs: &[VariableDef]) -> std::result::Result<(), String> {
+    let label = match kind {
+        VarKind::Visibility => "Visibility",
+        VarKind::PixelReplacement { .. } => "Pixel Replacement",
+        VarKind::TextReplacement => "Text Replacement",
+    };
+    let name = &layer.name;
+    if doc.is_background(layer.id) {
+        return Err(format!("the Background layer `{name}` can't have a {label} variable"));
+    }
+    let unmeasured = layer.frame.is_some() || layer.video.is_some();
+    let (pixels, text) = match &layer.content {
+        _ if unmeasured => (true, true),
+        LayerContent::Raster(_) | LayerContent::Fill(Fill::Solid(_)) | LayerContent::Shape(_) => (true, false),
+        LayerContent::Text(_) => (false, true),
+        LayerContent::Adjustment(Adjustment::Levels { .. }) | LayerContent::Smart(_) => (false, false),
+        LayerContent::Group(g) if g.artboard.is_none() && g.frame_stroke.is_none() => (false, false),
+        LayerContent::Filter(_) => (true, false),
+        _ => (true, true),
+    };
+    let offered = match kind {
+        VarKind::Visibility => true,
+        VarKind::PixelReplacement { .. } => pixels,
+        VarKind::TextReplacement => text,
+    };
+    if !offered {
+        return Err(format!("the {} layer `{name}` can't have a {label} variable", layer.content.kind_name()));
+    }
+    if defs.iter().any(|d| d.layer == layer.id && std::mem::discriminant(&d.kind) == std::mem::discriminant(kind)) {
+        return Err(format!("the layer `{name}` already has a {label} variable"));
+    }
+    Ok(())
+}
+
 // --------------------------------------------------------------------------- commands
 
 fn define(s: &mut Session, p: &Value) -> Result<Value> {
@@ -184,15 +236,16 @@ fn define(s: &mut Session, p: &Value) -> Result<Value> {
     for d in defs_in {
         let name = d.get("name").and_then(Value::as_str).ok_or_else(|| bad("image.variables.define", "a def needs `name`"))?;
         let layer = LayerId(d.get("layer").and_then(Value::as_u64).ok_or_else(|| bad("image.variables.define", "a def needs `layer`"))?);
-        if doc.layer(layer).is_none() {
+        let Some(bound) = doc.layer(layer) else {
             // A variable the document still holds for a deleted layer (an older file) comes back from a client, renamed
             // or not: it goes instead of failing the whole define (#26707). A layer no variable was bound to stays an error.
             if doc.variables.defs.iter().any(|e| e.layer == layer) {
                 continue;
             }
             return Err(EngineError::NoLayer(layer));
-        }
+        };
         let kind = parse_kind(d).ok_or_else(|| bad("image.variables.define", "a def needs a valid `type`"))?;
+        check_type(&doc, bound, &kind, &defs).map_err(|e| bad("image.variables.define", e))?;
         if defs.iter().any(|e: &VariableDef| e.name == name) {
             return Err(bad("image.variables.define", format!("duplicate variable `{name}`")));
         }
@@ -498,7 +551,7 @@ fn import_data_sets(s: &mut Session, p: &Value) -> Result<Value> {
 /// A boolean parameter that is `default` when absent; any other type is an error (#13927).
 fn bool_param(p: &Value, key: &str, default: bool) -> Result<bool> {
     match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad("file.import.variableDataSets", format!("`{key}` must be a boolean"))),
     }
@@ -558,7 +611,8 @@ pub fn decode_data_sets(bytes: &[u8], p: &Value) -> Result<String> {
 /// tab-separated and anything else comma-separated (#13932). `replace` (default true) swaps the
 /// document's data sets for the file's, false appends them (#13927). `useFirstColumnForNames`
 /// (default false) names each set after its first column, which still feeds its variable; a name
-/// the document already has falls back to "Data Set N" (#13928).
+/// the document already has, or an earlier row of the file used, falls back to the next free
+/// "Data Set N" (#13928).
 pub fn import_data_sets_text(s: &mut Session, text: &str, p: &Value) -> Result<Value> {
     let replace = bool_param(p, "replace", true)?;
     let vars = s.active().ok_or(EngineError::NoDocument)?.doc.variables.clone();
@@ -633,7 +687,11 @@ fn read_data_sets(vars: &Variables, text: &str, p: &Value) -> std::result::Resul
     let Some(header_line) = records.by_ref().find(|r| !r.trim().is_empty()) else {
         return Err(ImportProblem::EmptyFile.into());
     };
-    let delim = p.get("delimiter").and_then(Value::as_str).and_then(|d| d.bytes().next()).unwrap_or(if header_line.contains('\t') { b'\t' } else { b',' });
+    let delim = p
+        .get("delimiter")
+        .and_then(Value::as_str)
+        .and_then(|d| d.bytes().next())
+        .unwrap_or(if header_line.split('"').step_by(2).any(|outside| outside.contains('\t')) { b'\t' } else { b',' });
     // A line of only whitespace is blank, but one that holds a delimiter is a row of empty values (a
     // tab is whitespace too), which the row checks refuse.
     let records = records.filter(|r| !r.trim().is_empty() || r.as_bytes().contains(&delim));
@@ -663,8 +721,8 @@ fn read_data_sets(vars: &Variables, text: &str, p: &Value) -> std::result::Resul
         return Err(ImportProblem::DuplicateName(name.clone()).into());
     }
     let kept: &[DataSet] = if replace { &[] } else { &vars.data_sets };
-    // The names an appended set cannot reuse are the document's own; a repeat within the file stays as it is.
-    let taken: std::collections::HashSet<&str> = kept.iter().map(|d| d.name.as_str()).collect();
+    let mut occupied: HashSet<String> = kept.iter().map(|d| d.name.clone()).collect();
+    let mut next_number = kept.len() + 1;
     let mut sets = Vec::new();
     for (row, record) in records.enumerate() {
         let cells = split_csv(record, delim);
@@ -675,12 +733,25 @@ fn read_data_sets(vars: &Variables, text: &str, p: &Value) -> std::result::Resul
         if cells.len() < header.len() || cells.iter().skip(start).any(String::is_empty) {
             return Err(ImportProblem::MissingValue(place).into());
         }
-        // "Data Set N" counts places in the list after the import, so appended sets continue it.
-        let numbered = || format!("Data Set {}", kept.len() + row + 1);
-        let name = if first_column_names {
-            cells.first().filter(|c| !c.trim().is_empty() && !taken.contains(c.as_str())).cloned().unwrap_or_else(numbered)
+        // "Data Set N" counts places in the list after the import, so appended sets continue it;
+        // when that number is in use (an explicit name can take it) the next free one is used.
+        // Occupied names never become free during an import, so `next_number` only moves forward.
+        let mut numbered = |pos: usize, occupied: &mut HashSet<String>| {
+            let mut n = next_number.max(pos);
+            loop {
+                let candidate = format!("Data Set {n}");
+                n += 1;
+                if occupied.insert(candidate.clone()) {
+                    next_number = n;
+                    return candidate;
+                }
+            }
+        };
+        let pos = kept.len() + sets.len() + 1;
+        let name = if first_column_names && let Some(first) = cells.first().filter(|c| !c.trim().is_empty()) {
+            if occupied.insert(first.clone()) { first.clone() } else { numbered(pos, &mut occupied) }
         } else {
-            numbered()
+            numbered(pos, &mut occupied)
         };
         let mut values = Vec::new();
         for (var, cell) in named.iter().zip(cells.iter().skip(start)) {
@@ -1331,6 +1402,9 @@ mod locked_text_layer_tests;
 
 #[cfg(test)]
 mod missing_file_tests;
+
+#[cfg(test)]
+mod layer_kind_rules_tests;
 
 #[cfg(test)]
 mod apply_history_name_tests;

@@ -488,48 +488,43 @@ pub(crate) fn drain(app: &mut PhotocraftApp, state: &mut SliceTool, _response: &
     let locked_press = (app.ui.tool == Tool::SliceSelect)
         .then(|| events.windows(2).position(|pair| matches!(pair, [SliceEvent::Select { number: None, .. }, SliceEvent::Refused(SliceRefusal::Locked)])))
         .flatten();
-    let finished = app.ui.slices.pointer.and_then(|p| p.release.map(|(at, clicks)| (p.moved, at, clicks)));
-    if finished.is_some() {
+    let gesture = app.ui.slices.pointer.and_then(|p| p.release.map(|(at, clicks)| (p.moved, at, clicks)));
+    if gesture.is_some() {
         app.ui.slices.pointer = None;
     }
-    if let Some((moved, at, clicks)) = finished.filter(|_| locked_press.is_none()) {
-        let clicked = !moved && !matches!(settings(app).style, Constraint::Size(..));
-        for event in events {
-            match event {
-                SliceEvent::Select { .. } if !clicked => select_at(app, at),
-                // The click's own selection follows the other events.
-                SliceEvent::Select { .. } | SliceEvent::Draw(EditEvent::Commit { .. }) | SliceEvent::Command(SliceCommand::Options) if clicked => {}
-                event => apply(app, event),
-            }
-        }
-        if clicked {
-            select_at(app, at);
-            if clicks == 2 && app.ui.slices.selected.is_some() {
-                run_command(app, SliceCommand::Options);
-            }
-        }
-        return;
-    }
+    let gesture = gesture.filter(|_| locked_press.is_none());
+    let clicked = gesture.is_some_and(|(moved, ..)| !moved) && !matches!(settings(app).style, Constraint::Size(..));
     for (i, event) in events.into_iter().enumerate() {
         if locked_press.is_some_and(|at| i == at || i == at + 1) {
             continue;
         }
-        apply(app, event);
+        match (event, gesture) {
+            (SliceEvent::Select { .. }, Some((_, at, _))) if !clicked => select_at(app, at),
+            // The click's own selection follows the other events.
+            (SliceEvent::Select { .. } | SliceEvent::Draw(EditEvent::Commit { .. }) | SliceEvent::Command(SliceCommand::Options), _) if clicked => {}
+            (event, _) => apply(app, event),
+        }
+    }
+    if let Some((_, at, clicks)) = gesture.filter(|_| clicked) {
+        select_at(app, at);
+        if clicks == 2 && app.ui.slices.selected.is_some() {
+            run_command(app, SliceCommand::Options);
+        }
     }
     if locked_press.is_some() {
         locked_alert(app);
     }
 }
 
+/// Selects the slice under the document point `at`, or none.
+fn select_at(app: &mut PhotocraftApp, at: [f64; 2]) {
+    app.ui.slices.selected = slice_at(app, at).and_then(|number| usize::try_from(number).ok());
+}
+
 /// The alert a press on the slices opens while View › Lock Slices is on: OK only, and nothing changes (#26589). One
 /// alert is open at a time, so each press after OK opens it again.
 pub(crate) fn locked_alert(app: &mut PhotocraftApp) {
     let _ = crate::dialogs::alerts::alert(app, tl!("Slices are locked. To unlock them, turn off View › Lock Slices."));
-}
-
-/// Selects the slice under the document point `at`, or none.
-fn select_at(app: &mut PhotocraftApp, at: [f64; 2]) {
-    app.ui.slices.selected = slice_at(app, at).and_then(|number| usize::try_from(number).ok());
 }
 
 // ---------- the overlay ----------

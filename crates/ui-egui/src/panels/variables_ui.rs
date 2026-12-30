@@ -38,6 +38,8 @@ use crate::PhotocraftApp;
 #[cfg(test)]
 mod default_name_tests;
 #[cfg(test)]
+mod refused_ok_tests;
+#[cfg(test)]
 mod value_table_tests;
 #[cfg(test)]
 #[path = "variables_description_tests.rs"]
@@ -243,7 +245,7 @@ pub struct VariablesAnswer {
 pub struct VariablesDialog {
     state: VariablesState,
     table: ValueTable,
-    /// Layers available to bind, top to bottom: (id, display name, is-text).
+    /// Layers available to bind, bottom to top: (id, display name, whether it is the Background).
     layers: Vec<(u64, String, bool)>,
     /// The row an Apply click asked for; [`take`] runs it once.
     apply: Option<usize>,
@@ -341,10 +343,16 @@ fn description(ui: &mut egui::Ui, text: &'static str, picture: Option<Vec2>) {
     }
 }
 
-fn define_page(ui: &mut egui::Ui, layers: &[(u64, String, bool)], state: &mut VariablesState) {
+fn define_page(ui: &mut egui::Ui, layers: &[(u64, String, bool)], state: &mut VariablesState, table: &mut ValueTable) {
     let mut help = tl!("Variables let each data set control a layer's visibility, text or replacement pixels.");
     let mut picture = None;
-    let layer_entries: Vec<Entry<u64>> = layers.iter().map(|(id, name, _)| Entry::new(*id, label(name))).collect();
+    // The Background takes no variable (#26715), so it is no choice, unless a row still names it (an older file), which
+    // then stays readable and can be pointed at another layer or removed.
+    let layer_entries: Vec<Entry<u64>> = layers
+        .iter()
+        .filter(|(id, _, background)| !background || state.defs.iter().any(|d| d.layer == *id))
+        .map(|(id, name, _)| Entry::new(*id, label(name)))
+        .collect();
     let type_entries = entries(TYPES);
     let method_entries = entries(METHODS);
     let mut remove = None;
@@ -395,11 +403,14 @@ fn define_page(ui: &mut egui::Ui, layers: &[(u64, String, bool)], state: &mut Va
         );
     }
     if let Some(i) = remove {
-        state.defs.remove(i);
+        table.remove_definition(&mut state.defs, i);
     }
     if Button::new(label(tl!("Add Variable"))).show(ui).clicked() {
         let n = state.defs.len() + 1;
-        let layer = layers.first().map_or(0, |l| l.0);
+        // The Background takes no variable and a layer holds one of a type (#26715): start with the top layer that takes
+        // this one (`layers` runs bottom to top), else the top layer that isn't the Background.
+        let takes_it = |(id, _, background): &&(u64, String, bool)| !background && !state.defs.iter().any(|d| d.layer == *id && d.ty == visibility());
+        let layer = layers.iter().rev().find(takes_it).or_else(|| layers.iter().rev().find(|l| !l.2)).or_else(|| layers.last()).map_or(0, |l| l.0);
         state.defs.push(VarDef { name: format!("var{n}"), layer, ty: visibility(), method: fit(), align: center(), clip: false });
     }
     description(ui, help, picture);
@@ -425,8 +436,8 @@ const LAYER: ColumnKey = ColumnKey::new("layer");
 /// View state belongs to this opening of the dialog, never to the data sent to the engine.
 struct ValueTable {
     sort: ColumnSort,
-    /// The same key the data set uses, even after Define removes an earlier variable.
-    selected: Option<String>,
+    /// Index in Define order. Names can change or repeat, and sorting only moves displayed rows.
+    selected: Option<usize>,
     /// The editor writes through to the form, but the table keeps the pre-edit summary until blur.
     editing: Option<String>,
 }
@@ -482,7 +493,16 @@ impl DisplayOrder<usize> for ValueRows<'_> {
 impl ItemSource<usize> for ValueRows<'_> {}
 
 impl ValueTable {
-    // Each visit, and each Reset, starts in name order. Keep the selected variable, even if its row moves.
+    fn remove_definition(&mut self, defs: &mut Vec<VarDef>, index: usize) {
+        defs.remove(index);
+        self.selected = match self.selected {
+            Some(i) if i == index => None,
+            Some(i) if i > index => Some(i - 1),
+            other => other,
+        };
+    }
+
+    // Each visit starts in name order. Keep the selected variable, even if its row moves.
     fn page_changed(&mut self, previous: Page, current: Page) {
         if previous != current && current == Page::DataSets {
             self.sort = ColumnSort::ascending(NAME);
@@ -490,7 +510,7 @@ impl ValueTable {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, defs: &[VarDef], layers: &[(u64, String, bool)], set: &mut DataSetRow, cur: usize) {
-        let previous = self.selected.as_deref().and_then(|name| defs.iter().position(|def| def.name == name));
+        let previous = self.selected;
         let mut rows = ValueRows(Vec::with_capacity(defs.len()));
         for (index, def) in defs.iter().enumerate() {
             let Some(cell) = set.values.iter().find(|v| v.variable == def.name) else { continue };
@@ -555,9 +575,7 @@ impl ValueTable {
         // Resolve the pick against the rows the user saw before a blur can reorder the Value column.
         let was_editing = self.editing.take().is_some();
         let Some(row) = rows.0.into_iter().find(|r| r.index == selected) else { return };
-        if previous != Some(selected) {
-            self.selected = Some(row.def.name.clone());
-        }
+        self.selected = Some(selected);
         let Some(cell) = set.values.iter_mut().find(|v| v.variable == row.def.name) else { return };
         let mut editing = false;
         with_env(
@@ -667,15 +685,15 @@ impl StackDialog for VariablesDialog {
             if layers.is_empty() {
                 Notice::new(Tone::Info, label(tl!("Open a document to define variables."))).layout(NoticeLayout::Centred).show(ui);
             } else if state.page == Page::Define {
-                define_page(ui, layers, state);
+                define_page(ui, layers, state, table);
             } else {
                 asked = data_sets_page(ui, state, layers, table);
             }
             true
         });
         if reset {
-            // Reset can return to Data Sets from another page without a page change on the next pass.
-            table.sort = ColumnSort::ascending(NAME);
+            // Reset restores the opening definitions, so an edited index may now refer to another variable.
+            *table = ValueTable::default();
         }
         if reset || asked.is_some() || state.page != Page::DataSets {
             table.editing = None;
@@ -701,7 +719,10 @@ impl StackDialog for VariablesDialog {
     fn set_json_field(&mut self, _ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         let bad = |e: serde_json::Error| format!("`{field}` is not valid: {e}");
         match field {
-            "defs" => self.state.defs = serde_json::from_value(value).map_err(bad)?,
+            "defs" => {
+                self.state.defs = serde_json::from_value(value).map_err(bad)?;
+                self.table.selected = None;
+            }
             "dataSets" => self.state.data_sets = serde_json::from_value(value).map_err(bad)?,
             "page" => {
                 let page = serde_json::from_value(value).map_err(bad)?;
@@ -720,10 +741,10 @@ impl StackDialog for VariablesDialog {
     }
 }
 
-/// Layers available to bind, top to bottom: (id, display name, is-text).
+/// Layers available to bind, bottom to top: (id, display name, whether it is the Background).
 fn layer_options(app: &PhotocraftApp) -> Vec<(u64, String, bool)> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    st.doc.walk().iter().map(|(_, _, l)| (l.id.0, l.name.clone(), matches!(l.content, photocraft_doc::LayerContent::Text(_)))).collect()
+    st.doc.walk().iter().map(|(_, _, l)| (l.id.0, l.name.clone(), st.doc.is_background(l.id))).collect()
 }
 
 /// Menu entry points. Returns None for ids this module doesn't own.
@@ -760,7 +781,7 @@ fn save(app: &mut PhotocraftApp, state: &VariablesState, index: Option<usize>) -
 
 /// What OK does: saves the definitions and data sets. It applies nothing; the Data Sets page's
 /// Apply and Image › Apply Data Set… do.
-fn finish(app: &mut PhotocraftApp, answer: VariablesAnswer) -> Result<(), String> {
+fn finish(app: &mut PhotocraftApp, answer: &VariablesAnswer) -> Result<(), String> {
     save(app, &answer.state, None)
 }
 
@@ -782,8 +803,15 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
         }
     }
     if let Some(DialogResult::Ok(answer)) = app.framework.dialogs.take::<VariablesDialog>()
-        && let Err(error) = finish(app, answer)
+        && let Err(error) = finish(app, &answer)
     {
+        // A refused list opens again with every entry, so one wrong type doesn't cost the rest; Reset goes back to what
+        // the document holds.
+        if let Some(stored) = app.session.active().map(|st| VariablesState::from_doc(&st.doc, answer.state.page)) {
+            let mut again = VariablesDialog::new(stored, layer_options(app));
+            again.state = answer.state;
+            app.framework.dialogs.open(again);
+        }
         app.ui.status = error;
     }
 }

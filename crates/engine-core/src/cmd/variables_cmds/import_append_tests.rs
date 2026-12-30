@@ -1,17 +1,24 @@
 //! #13927: Replace Existing Data Sets off appends, and "Data Set N" counts places in the list.
 
 use super::*;
+use photocraft_doc::TextLayer;
 
 /// A document with two text variables, `Title` and `Badge`.
 fn session_with_variables() -> Session {
     let mut s = crate::session();
     s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
-    let layer = s.active().unwrap().doc.layers[0].id;
+    let [title, badge] = ["title", "badge"].map(|name| Layer::new(name, LayerContent::Text(TextLayer { text: "Old".into(), ..Default::default() })));
+    let (title_id, badge_id) = (title.id, badge.id);
+    s.edit("setup", |doc, _| {
+        doc.layers.extend([title, badge]);
+        Ok(())
+    })
+    .unwrap();
     s.execute(
         "image.variables.define",
         json!({"defs": [
-            {"name": "Title", "layer": layer.0, "type": "textReplacement"},
-            {"name": "Badge", "layer": layer.0, "type": "textReplacement"},
+            {"name": "Title", "layer": title_id.0, "type": "textReplacement"},
+            {"name": "Badge", "layer": badge_id.0, "type": "textReplacement"},
         ]}),
     )
     .unwrap();
@@ -90,4 +97,14 @@ fn wrong_typed_replace_is_an_error_not_a_panic() {
     let mut s = session_with_variables();
     assert!(import_data_sets_text(&mut s, THREE, &json!({"replace": "no"})).is_err());
     assert!(s.active().unwrap().doc.variables.data_sets.is_empty());
+}
+
+#[test]
+fn an_explicit_null_flag_is_an_error_not_the_default() {
+    for key in ["replace", "useFirstColumnForNames"] {
+        let mut s = session_with_variables();
+        let err = import_data_sets_text(&mut s, THREE, &json!({ key: null })).unwrap_err();
+        assert!(err.to_string().contains("must be a boolean"), "{key}: {err}");
+        assert!(s.active().unwrap().doc.variables.data_sets.is_empty());
+    }
 }
