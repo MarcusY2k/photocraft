@@ -100,13 +100,13 @@ fn a_size_used_inside_a_conditional_is_remembered_too() {
     assert_eq!(scripted(&mut app), Some(31.0));
 }
 
+/// The dialog holds whole sizes, so it opens with the whole number nearest to the size that ran.
 #[test]
-fn a_fraction_is_remembered_as_the_size_that_ran() {
+fn a_fraction_is_remembered_as_the_nearest_whole_size() {
     let mut app = app();
     let used = reply_size(&app.run(CRYSTALLIZE, json!({"cellSize": 10.6})).unwrap());
-    assert!(used.is_some());
-    let shown = opens_with(&mut app, CRYSTALLIZE, "cellSize");
-    assert!(shown.zip(used).is_some_and(|(shown, used)| (shown - used).abs() < 1e-3), "shown {shown:?}, used {used:?}");
+    assert!(used.is_some_and(|used| (used - 10.6).abs() < 1e-3), "the script's own size ran: {used:?}");
+    assert_eq!(opens_with(&mut app, CRYSTALLIZE, "cellSize"), Some(11.0));
 }
 
 #[test]
@@ -170,11 +170,12 @@ fn a_step_dialog_of_a_playing_action_is_remembered_too() {
     assert_eq!(opens_with(&mut app, CRYSTALLIZE, "cellSize"), Some(40.0));
 }
 
-/// Not measured for the neighbours, so their dialogs keep opening with what was last confirmed in them.
+/// Not measured for the neighbours, so their dialogs keep opening with what was last confirmed in them. Pointillize
+/// follows its runs since #31661, so Mosaic stands for them.
 #[test]
-fn a_scripted_pointillize_leaves_its_dialog_alone() {
+fn a_scripted_mosaic_leaves_its_dialog_alone() {
     let mut app = app();
-    let before = opens_with(&mut app, "filter.pixelate.pointillize", "cellSize");
-    app.run("filter.pixelate.pointillize", json!({"cellSize": 44})).unwrap();
-    assert_eq!(opens_with(&mut app, "filter.pixelate.pointillize", "cellSize"), before);
+    let before = opens_with(&mut app, "filter.pixelate.mosaic", "cellSize");
+    app.run("filter.pixelate.mosaic", json!({"cellSize": 44})).unwrap();
+    assert_eq!(opens_with(&mut app, "filter.pixelate.mosaic", "cellSize"), before);
 }
