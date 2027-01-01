@@ -34,8 +34,13 @@ pub use extract_channel::grayscale_keeps_one_channel;
 mod convert_profile_fogra39_tests;
 #[cfg(test)]
 mod convert_profile_same_tests;
+#[cfg(test)]
+#[path = "duotone_to_grayscale_tests.rs"]
+mod duotone_to_grayscale_tests;
 mod extract_channel;
 pub mod gradient_projection;
+#[cfg(test)]
+mod gray32_to_rgb_fill_tests;
 mod profile_dither;
 #[cfg(test)]
 mod working_profile_file_tests;
@@ -667,6 +672,9 @@ impl ColorState {
     /// shows it in, so the Gamut Warning count and Color Range › Out of Gamut agree with the pixels
     /// the canvas marks (#14224).
     pub fn gamut_mask(&self, doc: &Document, setup: &ProofSetup, threshold: f32) -> Result<(Vec<u8>, usize)> {
+        if proofs_own_inks(doc, &self.document_profile(doc), setup) {
+            return Ok(in_gamut(doc));
+        }
         gamut_mask_against(doc, &self.composite_profile(doc), setup, threshold)
     }
 
@@ -969,7 +977,8 @@ impl ColorState {
         }
         let lut = self.display_lut_with(doc, size, hdr, on)?;
         let mut bytes = lut.to_rgba8();
-        let check = if pv.gamut_warning { Some(GamutCheck::new(&display.source, &pv.setup.profile, pv.gamut_threshold).map_err(cms_err)?) } else { None };
+        let warn = pv.gamut_warning && !proofs_own_inks(doc, &self.document_profile(doc), &pv.setup);
+        let check = if warn { Some(GamutCheck::new(&display.source, &pv.setup.profile, pv.gamut_threshold).map_err(cms_err)?) } else { None };
         let s = (size - 1) as f32;
         for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let rgb = [(i % size) as f32 / s, ((i / size) % size) as f32 / s, (i / (size * size)) as f32 / s];
@@ -1142,12 +1151,40 @@ pub fn document_profile(doc: &Document) -> Arc<Profile> {
 /// (RGB 200,30,30 / 30,30,200 / 140,140,140 become 104 / 64 / 139; sGray gives 104 / 61 / 140),
 /// not its luma 81 (#17478). Duotones with more inks and 16-bit Duotones were not measured.
 pub fn swatch_in_doc(s: &Session, c: [f32; 4]) -> [f32; 4] {
-    let Some((st, target)) = s.active().and_then(|st| swatch_gray(&st.doc).map(|t| (st, t))) else { return c };
-    let default_gray = Builtin::DotGain20Compat;
-    if s.color().settings.working_gray != default_gray.id() || document_profile(&st.doc).content_hash() != default_gray.profile().content_hash() {
-        return c;
+    SwatchGray::of(s).and_then(|gray| gray.convert(c)).unwrap_or(c)
+}
+
+/// The conversion [`swatch_in_doc`] makes in the active document, for many colours or after the session is borrowed.
+#[derive(Clone)]
+pub struct SwatchGray(Arc<craft_cms::Transform>);
+
+impl SwatchGray {
+    /// `None` where [`swatch_in_doc`] keeps every colour.
+    pub fn of(s: &Session) -> Option<Self> {
+        let (st, target) = s.active().and_then(|st| swatch_gray(&st.doc).map(|t| (st, t)))?;
+        let default_gray = Builtin::DotGain20Compat;
+        if s.color().settings.working_gray != default_gray.id() || document_profile(&st.doc).content_hash() != default_gray.profile().content_hash() {
+            return None;
+        }
+        Self::to(&working_profile(ColorMode::Rgb), target.profile())
     }
-    swatch_to_gray(&working_profile(ColorMode::Rgb), target.profile(), c).unwrap_or(c)
+
+    /// The conversion from the RGB space `rgb` to the gray profile `target`.
+    fn to(rgb: &Arc<Profile>, target: &Profile) -> Option<Self> {
+        let opts = craft_cms::TransformOptions { intent: Intent::RelativeColorimetric, bpc: true, ..Default::default() };
+        craft_cms::cached(rgb, &Arc::new(target.clone()), opts).ok().map(Self)
+    }
+
+    /// `c` as equal R, G and B with its alpha; `None` when the conversion fails.
+    pub fn convert(&self, c: [f32; 4]) -> Option<[f32; 4]> {
+        let mut out = [0.0f32; 16];
+        self.0.eval(&[c[0], c[1], c[2]], &mut out).ok()?;
+        let g = out[0];
+        g.is_finite().then(|| {
+            let g = g.clamp(0.0, 1.0);
+            [g, g, g, c[3]]
+        })
+    }
 }
 
 /// The background colour as the Eraser paints it where it can't remove opacity (the Background, a layer with locked
@@ -1191,15 +1228,7 @@ pub fn swatch_sgray(s: &Session, c: [f32; 4]) -> Option<[f32; 4]> {
 /// A swatch colour of the RGB space `rgb` converted to the gray profile `target` (relative colorimetric with black
 /// point compensation), as equal R, G and B; None when the conversion fails.
 fn swatch_to_gray(rgb: &Arc<Profile>, target: &Profile, c: [f32; 4]) -> Option<[f32; 4]> {
-    let opts = craft_cms::TransformOptions { intent: Intent::RelativeColorimetric, bpc: true, ..Default::default() };
-    let t = craft_cms::cached(rgb, &Arc::new(target.clone()), opts).ok()?;
-    let mut out = [0.0f32; 16];
-    t.eval(&[c[0], c[1], c[2]], &mut out).ok()?;
-    let g = out[0];
-    g.is_finite().then(|| {
-        let g = g.clamp(0.0, 1.0);
-        [g, g, g, c[3]]
-    })
+    SwatchGray::to(rgb, target)?.convert(c)
 }
 
 /// The gray [`swatch_in_doc`] converts swatches to: sGray in Grayscale, gamma 2.2 in 8-bit Monotone.
@@ -1391,6 +1420,66 @@ fn drawn_type_color(c: &mut Color, from: ColorMode) {
     }
 }
 
+/// The record of the gray before widening (`Document::gray_before_linear`) while it still describes
+/// `doc`: a Grayscale document in 32 bits whose profile is still the linear tag widening wrote.
+pub(crate) fn widened_gray_record(doc: &Document) -> Option<&photocraft_doc::GrayBeforeLinear> {
+    doc.gray_before_linear
+        .as_ref()
+        .filter(|before| doc.mode == ColorMode::Grayscale && doc.depth == SampleType::F32 && doc.icc_profile.as_ref() == Some(&before.linear))
+}
+
+/// The gray a [`widened_gray_record`] names: its colours are in it. A record that is not a gray
+/// profile reads as narrowing's stand-in, the default transfer's Dot Gain 20%.
+pub(crate) fn recorded_gray_profile(before: &photocraft_doc::GrayBeforeLinear) -> Arc<Profile> {
+    profile_from_bytes(&before.own).ok().filter(|p| p.color_space == ColorSpace::Gray).unwrap_or_else(|| Arc::new(Builtin::DotGain20Compat.profile().clone()))
+}
+
+/// How the fill, text, shape and effect colours of a widened Grayscale document convert, when that
+/// differs from the pixels' transform (#29778). Those colours are in the gray the document had
+/// before widening (`Document::gray_before_linear`), not in the linear tag its pixels are in:
+/// - A document that leaves Grayscale for `dst` converts them from that gray, as narrowing reads
+///   them ([`crate::image_cmds`]'s `convert_gray_model_colours`) and as they would without the step
+///   through 32 bits. The record ends here: the document no longer holds gray colours for it to
+///   describe. `dst` being linear is not measured: the pixels' transform converts them, as before.
+/// - `dst_colours` is the gray the colours of a widened Grayscale destination are in, when `dst` is
+///   its linear tag (copied layers landing in it): they land in that gray, not in the tag. Copies
+///   from a widened RGB document come from the encoded variant of its tag, as its colours are
+///   encoded at every depth.
+///
+/// `src` is the profile the pixels convert from. The record is dropped only once the transform is
+/// made, so a failure leaves the document as it was. `None` (the pixels' transform converts the
+/// colours, as before) for every other document, and for a gray destination of no record.
+fn widened_gray_colour_transform(
+    doc: &mut Document,
+    src: &Profile,
+    dst: &Profile,
+    dst_colours: Option<&Profile>,
+    intent: Intent,
+    bpc: bool,
+) -> Result<Option<Transform>> {
+    if dst_colours.is_none() && space_mode(dst.color_space) == Some(ColorMode::Grayscale) {
+        return Ok(None);
+    }
+    let linear_dst = dst.trc.as_ref().is_some_and(|t| t.iter().all(craft_cms::Curve::is_identity));
+    let from_record = widened_gray_record(doc).filter(|_| dst_colours.is_some() || !linear_dst).map(recorded_gray_profile);
+    // RGB model colours stay encoded at every depth. Only reconstruct an encoded profile
+    // for a linear tag. A 32-bit document can already carry the original curves (#34810).
+    let from_record = from_record.map(|p| (*p).clone()).or_else(|| {
+        let linear_rgb = dst_colours.is_some()
+            && doc.mode == ColorMode::Rgb
+            && doc.depth == SampleType::F32
+            && src.trc.as_ref().is_some_and(|curves| curves.iter().all(curve_is_linear))
+            && src.a2b.iter().chain(&src.b2a).all(Option::is_none);
+        linear_rgb.then(|| crate::image_cmds::encoded_colour_profile(doc.icc_profile.as_deref().map(Vec::as_slice))).flatten()
+    });
+    let transform = match (from_record, dst_colours) {
+        (None, None) => None,
+        (from, to) => Some(Transform::new(from.as_ref().unwrap_or(src), to.unwrap_or(dst), intent, bpc).map_err(cms_err)?),
+    };
+    doc.gray_before_linear = None;
+    Ok(transform)
+}
+
 fn convert_fill(f: &mut Fill, from: ColorMode, separation: Option<&Separation>, cc: &mut dyn FnMut(&mut Color)) {
     match f {
         Fill::Solid(c) => cc(c),
@@ -1554,6 +1643,20 @@ pub fn convert_document(doc: &mut Document, dst: &Profile, intent: Intent, bpc: 
 /// Only that fallback changes: a document with a usable embedded profile converts from it, read
 /// after [`ink_duotone`] has turned a Duotone one into sRGB, exactly as [`convert_document`] does.
 pub fn convert_document_from(doc: &mut Document, untagged: &Profile, dst: &Profile, intent: Intent, bpc: bool) -> Result<()> {
+    convert_document_landing(doc, untagged, dst, None, intent, bpc)
+}
+
+/// [`convert_document_from`] for layers landing in another document: `dst_colours`, given when `dst`
+/// is the linear tag of a widened Grayscale document, is the gray that document's fill, text, shape
+/// and effect colours are in, which the copies' colours convert to instead of the tag (#29778).
+pub(crate) fn convert_document_landing(
+    doc: &mut Document,
+    untagged: &Profile,
+    dst: &Profile,
+    dst_colours: Option<&Profile>,
+    intent: Intent,
+    bpc: bool,
+) -> Result<()> {
     let to_mode = space_mode(dst.color_space).ok_or_else(|| EngineError::Other(format!("cannot convert to a {:?} profile", dst.color_space)))?;
     if to_mode != ColorMode::Grayscale {
         ink_duotone(doc);
@@ -1562,12 +1665,13 @@ pub fn convert_document_from(doc: &mut Document, untagged: &Profile, dst: &Profi
     let src: &Profile = embedded.as_deref().unwrap_or(untagged);
     let from_mode = doc.pixel_format().mode;
     let t = Transform::new(src, dst, intent, bpc).map_err(cms_err)?;
+    let widened = widened_gray_colour_transform(doc, src, dst, dst_colours, intent, bpc)?;
     let fmt = PixelFormat::new(to_mode, doc.depth, true);
     crate::image_cmds::for_each_surface(&mut doc.layers, false, &mut |surf, _| {
         let f = PixelFormat { alpha: surf.format().alpha, ..fmt };
         *surf = convert_surface(surf, from_mode, f, &t);
     });
-    convert_model_colors(doc, from_mode, to_mode, &t);
+    convert_model_colors(doc, from_mode, to_mode, widened.as_ref().unwrap_or(&t));
     doc.mode = to_mode;
     doc.icc_profile = Some(dst.to_bytes());
     // Leaving Indexed / Duotone: the palette and inks no longer apply.
@@ -1579,7 +1683,7 @@ pub fn convert_document_from(doc: &mut Document, untagged: &Profile, dst: &Profi
 
 /// Turns a Duotone document into the sRGB document it displays as: every gray pixel and colour
 /// value becomes its printed ink colour ([`Duotone::render`], sRGB like the inks), so converting
-/// to a colour mode keeps the inks' look, as Photoshop converts them to their equivalents.
+/// to a colour mode or with Image › Mode › Grayscale keeps the inks' look.
 /// Other documents (and Duotone without inks) are left alone.
 fn ink_duotone(doc: &mut Document) {
     if doc.mode != ColorMode::Duotone {
@@ -1624,10 +1728,23 @@ fn ink_surface(s: &Surface, d: &Duotone) -> Surface {
     let mut dp = vec![0.0f32; ds];
     ink(&s.default_pixel(), &mut dp);
     let mut out = Surface::with_default(to, &dp);
-    let tiles: Vec<_> = s.tiles().map(|(c, t)| (*c, t.clone())).collect();
-    let inked: Vec<Vec<u8>> = tiles
+    // Each distinct tile is inked once; coordinates that share a tile (a filled background)
+    // share the inked one.
+    let mut distinct: Vec<std::sync::Arc<photocraft_raster::Tile>> = Vec::new();
+    let mut slot: std::collections::HashMap<*const photocraft_raster::Tile, usize> = std::collections::HashMap::new();
+    let tiles: Vec<(photocraft_geom::TileCoord, usize)> = s
+        .tiles()
+        .map(|(c, tile)| {
+            let i = *slot.entry(std::sync::Arc::as_ptr(tile)).or_insert_with(|| {
+                distinct.push(tile.clone());
+                distinct.len() - 1
+            });
+            (*c, i)
+        })
+        .collect();
+    let inked: Vec<Vec<u8>> = distinct
         .par_iter()
-        .map(|(_, t)| {
+        .map(|t| {
             let src = t.bytes();
             let n = src.len() / sf.bytes_per_pixel().max(1);
             let mut dst = vec![0u8; n * to.bytes_per_pixel()];
@@ -1644,21 +1761,35 @@ fn ink_surface(s: &Surface, d: &Duotone) -> Surface {
             dst
         })
         .collect();
-    for ((c, _), bytes) in tiles.iter().zip(inked) {
-        let mut tile = out.tile_mut(*c).bytes_mut();
-        if tile.len() == bytes.len() {
-            tile.copy_from_slice(&bytes);
+    let shared: Vec<Option<std::sync::Arc<photocraft_raster::Tile>>> = inked
+        .iter()
+        .map(|bytes| {
+            let coord = photocraft_geom::TileCoord::new(0, 0);
+            let mut surface = Surface::new(to);
+            let mut tile = surface.tile_mut(coord).bytes_mut();
+            if tile.len() != bytes.len() {
+                return None;
+            }
+            tile.copy_from_slice(bytes);
+            drop(tile);
+            surface.tile(coord).cloned()
+        })
+        .collect();
+    for (coord, index) in tiles {
+        if let Some(Some(tile)) = shared.get(index) {
+            out.put_tiles([(coord, tile.clone())]);
         }
     }
     out
 }
 
-/// The transparent Exact Index's locks belong only to Indexed mode: leaving it frees them.
+/// The transparent Index layer's locks belong only to Indexed mode: leaving it frees them, also from a layer that
+/// no longer has the Background traits. The mode takes no lock of the user's, so these are the conversion's own.
 fn clear_indexed_only_locks(doc: &mut Document, mode: ColorMode) {
     if doc.mode == ColorMode::Indexed
         && mode != ColorMode::Indexed
         && doc.color_table.as_ref().is_some_and(|table| table.transparent.is_some())
-        && let Some(layer) = doc.background_mut()
+        && let Some(layer) = doc.layers.first_mut()
     {
         layer.locks.transparency = false;
         layer.locks.position = false;
@@ -1672,10 +1803,9 @@ fn clear_indexed_only_locks(doc: &mut Document, mode: ColorMode) {
 /// (default relative), `bpc` (default true).
 pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value> {
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
-    if doc.mode == ColorMode::Multichannel && mode != ColorMode::Multichannel {
-        return crate::multichannel_cmds::convert_from(s, mode, p);
-    }
     // Grayscale, CMYK and Lab flatten first when asked, as the menu's Flatten answer does (#23482, #28453).
+    // The choice is validated before any route, so a malformed value is refused from a
+    // Multichannel source too.
     let flatten_command = match mode {
         ColorMode::Grayscale => Some("image.mode.grayscale"),
         ColorMode::Cmyk => Some("image.mode.cmyk"),
@@ -1686,6 +1816,9 @@ pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value
         Some(command) if crate::image_cmds::mode_change_flatten(p, command)? => Some(command),
         _ => None,
     };
+    if doc.mode == ColorMode::Multichannel && mode != ColorMode::Multichannel {
+        return crate::multichannel_cmds::convert_from(s, mode, flatten);
+    }
     if doc.mode == mode && p.get("profile").is_none() {
         // A document already in the mode still flattens when the step asks for it; without
         // Flatten the same-mode step stays a no-op (#23494).
@@ -1771,6 +1904,7 @@ pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value
         })?;
         Ok(reply)
     } else {
+        let dither = mode == ColorMode::Grayscale && doc.mode == ColorMode::Rgb && doc.depth == SampleType::U8 && s.color().settings.dither;
         let edit = move |doc: &mut Document, active: &mut Option<photocraft_doc::LayerId>, _: &crate::jobs::JobCtx| {
             clear_indexed_only_locks(doc, mode);
             if let Some(command) = flatten {
@@ -1778,8 +1912,17 @@ pub fn convert_mode(s: &mut Session, mode: ColorMode, p: &Value) -> Result<Value
             } else if let Some(target) = crate::image_cmds::DiscardingMode::of(mode).filter(|target| target.discards_from(doc)) {
                 crate::image_cmds::discard_mode_adjustments(doc, active, target, true);
             }
+            // Image › Mode › Grayscale grays the printed colours, not the gray under the inks (#29017).
+            // Done here because Convert to Profile and opening a file keep that gray.
+            if mode == ColorMode::Grayscale {
+                ink_duotone(doc);
+            }
             let lost = crate::adjust_params::light_loss(doc, mode);
-            convert_document_from(doc, &untagged, &dst, intent, bpc)?;
+            if dither {
+                profile_dither::grayscale(doc, &untagged, &dst, intent, bpc)?;
+            } else {
+                convert_document_from(doc, &untagged, &dst, intent, bpc)?;
+            }
             Ok(lost)
         };
         crate::jobs::edit_job(s, label, edit, |lost| crate::adjust_params::with_warnings(reply, lost))
@@ -1809,7 +1952,24 @@ pub(crate) fn mode_step_label(mode: ColorMode) -> &'static str {
 /// in [`ColorState::composite_profile`] instead, the space the canvas shows ([`ColorState::gamut_mask`],
 /// #14224).
 pub fn gamut_mask(doc: &Document, setup: &ProofSetup, threshold: f32) -> Result<(Vec<u8>, usize)> {
+    if proofs_own_inks(doc, &document_profile(doc), setup) {
+        return Ok(in_gamut(doc));
+    }
     gamut_mask_against(doc, &composite_profile(doc), setup, threshold)
+}
+
+/// Whether `setup` proofs a CMYK document in the document's own profile: every ink it holds is one the proof prints, so
+/// the gamut warning flags nothing, whatever the RGB composite on the display looks like (#30836).
+fn proofs_own_inks(doc: &Document, own: &Profile, setup: &ProofSetup) -> bool {
+    doc.mode == ColorMode::Cmyk && crate::file_cmds::same_profile(own, &setup.profile)
+}
+
+/// [`gamut_mask`] for a document with no pixel out of gamut. Empty past [`photocraft_compose::MAX_RENDER_PIXELS`], where
+/// the composite a mask is made from is empty too.
+fn in_gamut(doc: &Document) -> (Vec<u8>, usize) {
+    let pixels = u64::from(doc.size.width) * u64::from(doc.size.height);
+    let len = if pixels > photocraft_compose::MAX_RENDER_PIXELS { 0 } else { usize::try_from(pixels).unwrap_or(0) };
+    (vec![0; len], 0)
 }
 
 fn gamut_mask_against(doc: &Document, source: &Profile, setup: &ProofSetup, threshold: f32) -> Result<(Vec<u8>, usize)> {
@@ -1860,6 +2020,13 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
     let bytes = if spec == "none" {
         None
+    } else if spec == "embedded" {
+        // Keeps the document's own tag byte for byte, readable or not (corrupt bytes, or a profile of another colour
+        // space). `document` instead resolves the tag and falls back to the working profile when it cannot be read.
+        match &doc.icc_profile {
+            Some(tag) => Some(tag.clone()),
+            None => return Err(EngineError::Other("the document has no embedded profile to keep".into())),
+        }
     } else {
         // A working-space alias waits for a slow profile file, so the stand-in is never written as the tag.
         s.color().await_working(Some(spec), doc.mode);
@@ -2141,7 +2308,7 @@ fn convert_to_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let discard_measured_adjustments = discard_adjustments && doc.mode == ColorMode::Rgb && doc.depth == SampleType::U8 && dst.color_space == ColorSpace::Gray;
     let mut lost = Vec::new();
     s.edit("Convert to Profile", |doc, active| {
-        // The destination is never Indexed: a transparent Exact Index layer is freed of its Indexed-only locks.
+        // The destination is never Indexed: a transparent Index layer is freed of its Indexed-only locks.
         clear_indexed_only_locks(doc, ColorMode::Rgb);
         if flatten {
             // Flatten consumes the displayed image; discarded hidden objects need no source read.
@@ -2204,19 +2371,24 @@ fn profile_info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "profile": info, "builtins": builtins }))
 }
 
-fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
-    let st = s.active().ok_or(EngineError::NoDocument)?;
-    let (id, doc) = (st.doc.id, st.doc.clone());
-    let name = p.get("profile").and_then(Value::as_str).unwrap_or("working-cmyk").to_string();
+/// The proof profile `spec` names for `doc`, the `working…` specs read from Color Settings.
+fn proof_profile(s: &Session, spec: &str, doc: &Document) -> Result<Arc<Profile>> {
     // An automation gate means the caller only holds directory capabilities, which do not cover a
     // working space stored as a profile file (as in `convert_mode`).
-    if s.authorize.is_some() && s.color().working_reads_file(Some(&name), ColorMode::Cmyk) {
+    if s.authorize.is_some() && s.color().working_reads_file(Some(spec), ColorMode::Cmyk) {
         return Err(EngineError::Other(format!(
             "the working space in Color Settings is a profile file, which automation can't read; pass a built-in `profile` (for example `{}`)",
             Builtin::CoatedCmyk.id()
         )));
     }
-    let profile = s.color().resolve(&name, Some(&doc), Some(ColorMode::Cmyk))?;
+    s.color().resolve(spec, Some(doc), Some(ColorMode::Cmyk))
+}
+
+fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let (id, doc) = (st.doc.id, st.doc.clone());
+    let name = p.get("profile").and_then(Value::as_str).unwrap_or("working-cmyk").to_string();
+    let profile = proof_profile(s, &name, &doc)?;
     let intent = intent_param(p)?;
     let setup = ProofSetup {
         name,
@@ -2245,6 +2417,8 @@ fn proof_colors(s: &mut Session, p: &Value) -> Result<Value> {
 fn gamut_warning(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let doc = st.doc.clone();
+    // Resolved before anything changes, so a refused or unreadable override leaves the warning as it was.
+    let other = p.get("profile").and_then(Value::as_str).map(|spec| proof_profile(s, spec, &doc)).transpose()?;
     let pv = s.color_mut().proof_mut(doc.id);
     pv.gamut_warning = p.get("on").and_then(Value::as_bool).unwrap_or(!pv.gamut_warning);
     if let Some(t) = p.get("threshold").and_then(Value::as_f64) {
@@ -2252,11 +2426,12 @@ fn gamut_warning(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut setup = pv.setup.clone();
     let (on, threshold) = (pv.gamut_warning, pv.gamut_threshold);
-    if let Some(spec) = p.get("profile").and_then(Value::as_str) {
-        setup.profile = resolve_profile(spec, Some(&doc), Some(ColorMode::Cmyk))?;
+    if let Some(profile) = other {
+        setup.profile = profile;
     }
     let (_, count) = s.color().gamut_mask(&doc, &setup, threshold)?;
-    let total = doc.size.width as usize * doc.size.height as usize;
+    // 64 bits: a document may hold more pixels than a 32-bit `usize` (wasm) counts.
+    let total = u64::from(doc.size.width) * u64::from(doc.size.height);
     Ok(json!({ "on": on, "profile": setup.profile.description, "threshold": threshold, "outOfGamut": count, "fraction": count as f64 / total.max(1) as f64 }))
 }
 
@@ -2498,7 +2673,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "edit.assignProfile",
             "Assign Profile…",
             ["Edit"],
-            r##"{"profile":"working|srgb|display-p3|adobe-rgb-compat|prophoto-compat|linear-srgb|rec2020|gray-gamma-2.2|sgray|dot-gain-20-compat|lab-d50|coated-cmyk|none" (or a path to an .icc file)}"##,
+            r##"{"profile":"working|srgb|display-p3|adobe-rgb-compat|prophoto-compat|linear-srgb|rec2020|gray-gamma-2.2|sgray|dot-gain-20-compat|lab-d50|coated-cmyk|none" (or a path to an .icc file)} (`document` = the document's own profile, replaced by the working one when its tag cannot be read; `embedded` = keep the document's tag byte for byte, even one that cannot be read)"##,
             assign_profile_enabled,
             assign_profile,
             true
@@ -2677,6 +2852,35 @@ mod tests {
         assert_eq!(info["profile"]["colorSpace"], "Cmyk");
         assert!(info["builtins"].as_array().unwrap().len() >= 10);
         assert!(s.execute("edit.convertToProfile", json!({"profile": "nope"})).is_err());
+    }
+
+    /// Assigning the document's own profile with `embedded` keeps a tag that cannot be read (corrupt bytes, or another colour space) as it is, while `document`
+    /// replaces it with the working profile as it always did; a tag that reads is assigned as it is by both, and
+    /// `embedded` on an untagged document is refused.
+    #[test]
+    fn assigning_the_document_profile_keeps_a_tag_that_cannot_be_read() {
+        let mut s = session("rgb", 8);
+        let cmyk = Builtin::CoatedCmyk.profile().to_bytes();
+        for tag in [std::sync::Arc::new(b"not an icc profile".to_vec()), cmyk] {
+            std::sync::Arc::make_mut(s.active_mut().unwrap().doc_mut()).icc_profile = Some(tag.clone());
+            s.execute("edit.assignProfile", json!({"profile": "document"})).unwrap();
+            assert_ne!(doc(&s).icc_profile.as_deref(), Some(&*tag), "`document` replaces the unreadable tag");
+            assert!(embedded_profile(doc(&s)).is_some(), "with a profile that reads");
+            std::sync::Arc::make_mut(s.active_mut().unwrap().doc_mut()).icc_profile = Some(tag.clone());
+            s.execute("edit.assignProfile", json!({"profile": "embedded"})).unwrap();
+            assert_eq!(doc(&s).icc_profile.as_deref(), Some(&*tag), "`embedded` keeps the unreadable tag");
+        }
+        s.execute("edit.assignProfile", json!({"profile": "display-p3"})).unwrap();
+        let readable = doc(&s).icc_profile.clone();
+        for spec in ["document", "embedded"] {
+            s.execute("edit.assignProfile", json!({"profile": spec})).unwrap();
+            assert_eq!(doc(&s).icc_profile, readable, "a tag that reads is assigned as it is by `{spec}`");
+        }
+        s.execute("edit.assignProfile", json!({"profile": "none"})).unwrap();
+        assert!(s.execute("edit.assignProfile", json!({"profile": "embedded"})).is_err(), "no tag to keep");
+        assert!(doc(&s).icc_profile.is_none());
+        s.execute("edit.assignProfile", json!({"profile": "document"})).unwrap();
+        assert!(doc(&s).icc_profile.is_some(), "an untagged document gets the working profile");
     }
 
     #[test]
@@ -3121,3 +3325,9 @@ mod convert_profile_adjustment_tests;
 
 #[cfg(test)]
 mod extract_channel_tests;
+
+#[cfg(test)]
+mod mode_grayscale_dither_tests;
+
+#[cfg(test)]
+mod gamut_own_profile_tests;
